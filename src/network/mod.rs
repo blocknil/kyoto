@@ -51,8 +51,11 @@ const TWO_HOUR: Duration = Duration::from_secs(60 * 60 * 2);
 const TCP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
 // Ping the peer if we have not exchanged messages for two minutes
 const SEND_PING: Duration = Duration::from_secs(60 * 2);
-// An absolute maximum timeout to respond to a batch filter request
+// The longest a peer may go without sending a filter while a batch is outstanding
 const MAX_FILTER_RESPONSE_TIME_SEC: Duration = Duration::from_secs(20);
+// The longest a whole batch may take. Without it, a peer that sends a single filter just before each
+// timeout could hold up the sync for hours. A full batch of 20 kB filters fits at 70 kB per second.
+const MAX_FILTER_BATCH_TIME: Duration = Duration::from_secs(60 * 5);
 
 // These are the parameters of the "tried" and "new" tables
 const B_TRIED: usize = 4;
@@ -390,33 +393,35 @@ impl Default for PingState {
 
 #[derive(Debug, Clone, Default)]
 struct FilterRate {
-    waiting_for: Option<(BlockHash, Instant)>,
+    // The stop hash of the batch, when it was requested, and when it last made progress.
+    waiting_for: Option<(BlockHash, Instant, Instant)>,
 }
 
 impl FilterRate {
     fn batch_requested(&mut self, stop_hash: BlockHash) {
-        if let Some((hash, _)) = self.waiting_for {
+        if let Some((hash, _, _)) = self.waiting_for {
             if hash.eq(&stop_hash) {
                 return;
             }
         }
-        self.waiting_for = Some((stop_hash, Instant::now()))
+        let now = Instant::now();
+        self.waiting_for = Some((stop_hash, now, now))
     }
 
     fn filter_received(&mut self, block_hash: BlockHash) {
-        if let Some((hash, _)) = self.waiting_for {
-            if hash.eq(&block_hash) {
-                self.waiting_for = None;
-            }
+        if let Some((hash, requested, _)) = self.waiting_for {
+            self.waiting_for = if hash.eq(&block_hash) {
+                None
+            } else {
+                Some((hash, requested, Instant::now()))
+            };
         }
     }
 
     fn slow_peer(&self) -> bool {
-        if let Some((_, then)) = self.waiting_for {
-            let elapsed = then.elapsed();
-            if elapsed > MAX_FILTER_RESPONSE_TIME_SEC {
-                return true;
-            }
+        if let Some((_, requested, progress)) = self.waiting_for {
+            return progress.elapsed() > MAX_FILTER_RESPONSE_TIME_SEC
+                || requested.elapsed() > MAX_FILTER_BATCH_TIME;
         }
         false
     }
@@ -617,6 +622,7 @@ mod tests {
         BlockHash,
     };
 
+    use crate::chain::chain::FILTER_BATCH_SIZE;
     use crate::network::{LastBlockMonitor, MessageState, PingState};
 
     use super::{AddressBook, FilterRate, Record, MAX_TRIED_FAILURES};
@@ -786,5 +792,46 @@ mod tests {
         assert!(!filter_rate.slow_peer());
         tokio::time::sleep(Duration::from_secs(21)).await;
         assert!(filter_rate.slow_peer());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_filter_rate_resets_on_progress() {
+        let mut filter_rate = FilterRate::default();
+        let stop_hash = BlockHash::from_byte_array([1; 32]);
+        let intermediate = BlockHash::from_byte_array([2; 32]);
+        filter_rate.batch_requested(stop_hash);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        filter_rate.filter_received(intermediate);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(!filter_rate.slow_peer());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(filter_rate.slow_peer());
+        filter_rate.filter_received(stop_hash);
+        assert!(!filter_rate.slow_peer());
+    }
+
+    // How many filters of a full batch arrive before the peer is dropped, or `None` if it is kept.
+    async fn dropped_after(between_filters: Duration) -> Option<u32> {
+        let mut filter_rate = FilterRate::default();
+        let stop_hash = BlockHash::from_byte_array([1; 32]);
+        filter_rate.batch_requested(stop_hash);
+        for received in 0..FILTER_BATCH_SIZE {
+            tokio::time::advance(between_filters).await;
+            if filter_rate.slow_peer() {
+                return Some(received);
+            }
+            filter_rate.filter_received(BlockHash::from_byte_array([2; 32]));
+        }
+        filter_rate.filter_received(stop_hash);
+        assert!(!filter_rate.slow_peer());
+        None
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_filter_rate_limits_whole_batch() {
+        // Filters of 20 kB at 70 kB per second
+        assert_eq!(dropped_after(Duration::from_millis(285)).await, None);
+        // Always in time for the next filter, but never done with the batch
+        assert_eq!(dropped_after(Duration::from_secs(19)).await, Some(15));
     }
 }
