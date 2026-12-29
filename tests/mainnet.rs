@@ -76,13 +76,13 @@ async fn ask(name_server: &str) -> Vec<SocketAddr> {
     found.unwrap_or_default()
 }
 
-/// A few nodes of each name server, no two of them in one network.
-async fn nodes() -> Vec<SocketAddr> {
+/// So many nodes of each name server, no two of them in one network.
+async fn nodes(of_each: usize) -> Vec<SocketAddr> {
     let mut nodes = Vec::new();
     for name_server in NAME_SERVERS {
         let mut some = ask(name_server).await;
         some.shuffle(&mut thread_rng());
-        nodes.extend(some.into_iter().take(4));
+        nodes.extend(some.into_iter().take(of_each));
     }
     nodes.shuffle(&mut thread_rng());
     let mut networks = HashSet::new();
@@ -609,13 +609,7 @@ struct Cost {
 }
 
 /// Catches up from the block `behind` blocks before the last one of `agreed`, and checks each filter.
-async fn catch_up(
-    what: &str,
-    nodes: &[SocketAddr],
-    agreed: &Agreed,
-    behind: usize,
-    line: Line,
-) -> Cost {
+async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cost {
     let counts = Arc::new(Counts {
         line,
         ..Default::default()
@@ -623,86 +617,108 @@ async fn catch_up(
     if let Some(every) = line.drops_out_every {
         counts.drop_out(every);
     }
-    let peers = nodes.iter().map(|node| {
-        let mut peer = TrustedPeer::from_socket_addr(proxy(*node, &counts));
-        peer.set_services(wanted());
-        peer
-    });
     let blocks = agreed.headers.len() - behind;
     let filters = agreed.filters.len() - behind;
-    let known = agreed.filters[filters - KNOWN..filters].iter();
-    let (node, client) = Builder::new(Network::Bitcoin)
-        .add_peers(peers)
-        .whitelist_only()
-        .required_peers(REQUIRED as u8)
-        .handshake_timeout(Duration::from_secs(5))
-        .response_timeout(Duration::from_secs(20))
-        .chain_state(ChainState::Snapshot(agreed.snapshot(blocks)))
-        .known_filter_headers(
-            START.0 + (blocks - KNOWN) as u32,
-            known.map(|(_, header)| *header),
-        )
-        .fetch_witness_data()
-        .headers_only_sync()
-        .build();
-    let before_first = START.0 + blocks as u32 - 1;
     let started = Instant::now();
-    tokio::spawn(node.run());
-    let Client {
-        requester,
-        mut event_rx,
-        mut warn_rx,
-        mut info_rx,
-    } = client;
     let mut agreed_after = None;
     let (mut read, mut matches) = (Vec::new(), 0);
     let mut warnings = Vec::new();
+    let (mut clients, mut without_progress) = (0, 0);
+    // A client ends when its nodes are used up. The next one goes on from there with others, as long as there
+    // is some progress.
     let tip = loop {
-        let event = tokio::select! {
-            event = event_rx.recv() => match event {
-                Some(event) => event,
-                None => break Err("no more nodes to go to"),
-            },
-            Some(warning) = warn_rx.recv() => {
-                warnings.push(warning.to_string());
-                continue;
-            }
-            Some(info) = info_rx.recv() => {
-                if let (Info::CFHeadersAdded(_), None) = (info, agreed_after) {
-                    agreed_after = Some(started.elapsed());
+        clients += 1;
+        let before = read.len();
+        // Filters of blocks that are newer than the agreed ones are read once more
+        read.truncate(behind);
+        let (blocks, filters) = (blocks + read.len(), filters + read.len());
+        let peers = nodes(2).await;
+        let peers = peers.iter().map(|node| {
+            let mut peer = TrustedPeer::from_socket_addr(proxy(*node, &counts));
+            peer.set_services(wanted());
+            peer
+        });
+        let known = agreed.filters[filters - KNOWN..filters].iter();
+        let (node, client) = Builder::new(Network::Bitcoin)
+            .add_peers(peers)
+            .whitelist_only()
+            .required_peers(REQUIRED as u8)
+            .handshake_timeout(Duration::from_secs(5))
+            .response_timeout(Duration::from_secs(20))
+            .chain_state(ChainState::Snapshot(agreed.snapshot(blocks)))
+            .known_filter_headers(
+                START.0 + (blocks - KNOWN) as u32,
+                known.map(|(_, header)| *header),
+            )
+            .fetch_witness_data()
+            .headers_only_sync()
+            .build();
+        let base = read.len() as u32;
+        let before_first = START.0 + blocks as u32 - 1;
+        tokio::spawn(node.run());
+        let Client {
+            requester,
+            mut event_rx,
+            mut warn_rx,
+            mut info_rx,
+        } = client;
+        let mut compared = false;
+        let end = loop {
+            let event = tokio::select! {
+                event = event_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break Err("no more nodes to go to"),
+                },
+                Some(warning) = warn_rx.recv() => {
+                    warnings.push(warning.to_string());
+                    continue;
                 }
-                continue;
-            }
-            _ = tokio::time::sleep(Duration::from_secs(120)) => break Err("nothing came for a while"),
-        };
-        match event {
-            Event::IndexedFilter(filter) => {
-                let (height, block) = (filter.height(), filter.block_hash());
-                if filter.contains_any(&scripts()) {
-                    match requester.get_block(block).await {
-                        Ok(_) => matches += 1,
-                        Err(_) => break Err("a block didn't come"),
+                Some(info) = info_rx.recv() => {
+                    if matches!(info, Info::CFHeadersAdded(_)) {
+                        compared = true;
+                        agreed_after = agreed_after.or(Some(started.elapsed()));
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(120)) => break Err("nothing came for a while"),
+            };
+            match event {
+                Event::IndexedFilter(filter) => {
+                    let (height, block) = (filter.height(), filter.block_hash());
+                    if filter.contains_any(&scripts()) {
+                        match requester.get_block(block).await {
+                            Ok(_) => matches += 1,
+                            Err(_) => break Err("a block didn't come"),
+                        }
+                    }
+                    read.push((height, block, FilterHash::hash(&filter.into_contents())));
+                }
+                // It comes after the block headers for the first time
+                Event::FiltersSynced(update) => {
+                    let last = before_first + read.len() as u32 - base;
+                    if compared && last >= update.tip().height() {
+                        break Ok(update.tip());
+                    }
+                    if !all_ready(&requester).await || requester.rescan_from(last).is_err() {
+                        break Err("no more nodes to go to");
                     }
                 }
-                read.push((height, block, FilterHash::hash(&filter.into_contents())));
+                Event::ChainUpdate(_) => (),
             }
-            // It comes after the block headers for the first time
-            Event::FiltersSynced(update) => {
-                let last = before_first + read.len() as u32;
-                if agreed_after.is_some() && last >= update.tip().height() {
-                    break Ok(update.tip());
-                }
-                if !all_ready(&requester).await || requester.rescan_from(last).is_err() {
-                    break Err("no more nodes to go to");
-                }
-            }
-            Event::ChainUpdate(_) => (),
+        };
+        let _ = requester.shutdown();
+        without_progress = if read.len() > before {
+            0
+        } else {
+            without_progress + 1
+        };
+        if end.is_ok() || without_progress == 3 {
+            break end;
         }
     };
     let took = started.elapsed();
     let connections = counts.connections.lock().unwrap().clone();
     let finished = Instant::now();
-    let _ = requester.shutdown();
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let kinds = counts.kinds.lock().unwrap().clone();
@@ -723,7 +739,7 @@ async fn catch_up(
         sent - sum(1)
     );
     println!(
-        "RESULT   {} filters on the wire, {} connections, {matches} blocks fetched, warnings: {warnings:?}",
+        "RESULT   {} filters on the wire, {} connections, {matches} blocks fetched, {clients} clients, warnings: {warnings:?}",
         on_wire.len(),
         connections.len(),
     );
@@ -793,14 +809,12 @@ async fn all_ready(requester: &Requester) -> bool {
 
 /// Catches up over so many blocks, and is opened again at once.
 async fn measure(what: &str, blocks: usize, line: Line) -> [Cost; 2] {
-    let nodes = nodes().await;
+    let nodes = nodes(4).await;
     let agreed = Agreed::from(&nodes, blocks + KNOWN);
     println!("RESULT {what}: the test itself is ready");
-    // Others than those that were just asked
-    let nodes: Vec<_> = nodes.into_iter().rev().collect();
     [
-        catch_up(what, &nodes, &agreed, blocks, line).await,
-        catch_up("opened again", &nodes, &agreed, 0, line).await,
+        catch_up(what, &agreed, blocks, line).await,
+        catch_up("opened again", &agreed, 0, line).await,
     ]
 }
 
@@ -905,7 +919,7 @@ async fn weak_a_month() {
 #[tokio::test]
 #[ignore = "talks to public nodes"]
 async fn what_the_name_servers_give() {
-    let reference = nodes().await;
+    let reference = nodes(4).await;
     let headers = reference.iter().find_map(|node| {
         let mut direct = Direct::connect(*node).ok()?;
         direct.headers().ok()
