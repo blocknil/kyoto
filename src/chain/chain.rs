@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use bitcoin::{
     block::Header,
     p2p::message_filter::{CFHeaders, CFilter, GetCFHeaders, GetCFilters},
-    BlockHash, Network,
+    BlockHash, FilterHeader, Network,
 };
 
 use super::{
@@ -18,11 +18,16 @@ use crate::{FilterType, IndexedFilter};
 
 const CF_HEADER_BATCH_SIZE: u32 = 1_999;
 pub(crate) const FILTER_BATCH_SIZE: u32 = 999;
+// How many filter headers known from an earlier sync are compared with those of the peers. BIP-157
+// recommends this many.
+const KNOWN_CF_HEADERS_COMPARED: usize = 100;
 
 #[derive(Debug)]
 pub(crate) struct Chain {
     pub(crate) header_chain: BlockTree,
     request_state: FilterRequestState,
+    // The latest filter headers known from an earlier sync, by height
+    known_cf_headers: Vec<(BlockHash, FilterHeader)>,
     network: Network,
     dialog: Arc<Dialog>,
     filter_type: FilterType,
@@ -32,6 +37,7 @@ impl Chain {
     pub(crate) fn new(
         network: Network,
         chain_state: ChainState,
+        known_cf_headers: Option<(u32, Vec<FilterHeader>)>,
         dialog: Arc<Dialog>,
         quorum_required: u8,
         filter_type: FilterType,
@@ -40,12 +46,40 @@ impl Chain {
             ChainState::Snapshot(snapshot) => BlockTree::from_snapshot(snapshot, network),
             ChainState::Checkpoint(cp) => BlockTree::new(cp, network),
         };
-        Chain {
+        // Stored by block, so these are ignored for blocks that are reorganized later.
+        let (first_height, headers) = known_cf_headers.unwrap_or_default();
+        let mut known_cf_headers: Vec<_> = headers
+            .into_iter()
+            .zip(first_height..)
+            .filter_map(|(header, height)| {
+                let block = header_chain.header_at_height(height)?;
+                Some((block.block_hash(), header))
+            })
+            .collect();
+        let last_height = known_cf_headers
+            .last()
+            .and_then(|(hash, _)| header_chain.height_of_hash(*hash));
+        let compared = known_cf_headers.len().min(KNOWN_CF_HEADERS_COMPARED);
+        known_cf_headers.drain(..known_cf_headers.len() - compared);
+        let mut chain = Chain {
             header_chain,
             request_state: FilterRequestState::new(quorum_required),
+            known_cf_headers,
             network,
             dialog,
             filter_type,
+        };
+        if let Some(height) = last_height {
+            chain.assume_checked_to(height);
+        }
+        chain
+    }
+
+    // Start after this height. The known filter headers are compared nonetheless.
+    pub(crate) fn assume_checked_to(&mut self, height: u32) {
+        self.header_chain.assume_checked_to(height);
+        for (hash, _) in &self.known_cf_headers {
+            self.header_chain.require_commitment(*hash);
         }
     }
 
@@ -197,6 +231,16 @@ impl Chain {
             .ok_or(CFHeaderSyncError::HeaderChainIndexOverflow)?;
         if expected_start_height.ne(&request.start_height) {
             return Err(CFHeaderSyncError::StartHeightMisalignment);
+        }
+
+        let differs = self.known_cf_headers.iter().find_map(|(hash, known)| {
+            let height = self.header_chain.height_of_hash_canonical_only(*hash)?;
+            let index = height.checked_sub(request.start_height)?;
+            let received = batch.inner.get(index as usize)?;
+            received.header.ne(known).then_some(height)
+        });
+        if let Some(height) = differs {
+            return Err(CFHeaderSyncError::KnownHeaderMismatch(height));
         }
 
         let mut agreeing_peers = match self.request_state.pending_batch.take() {
@@ -441,6 +485,7 @@ mod tests {
         Chain::new(
             bitcoin::Network::Regtest,
             ChainState::Checkpoint(anchor),
+            None,
             Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
             peers,
             FilterType::Basic,

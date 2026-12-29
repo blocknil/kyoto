@@ -55,6 +55,7 @@ pub enum CFHeaderSyncError {
     HeaderChainIndexOverflow,
     UnexpectedCFHeaderMessage,
     StartHeightMisalignment,
+    KnownHeaderMismatch(u32),
 }
 
 impl core::fmt::Display for CFHeaderSyncError {
@@ -83,6 +84,12 @@ impl core::fmt::Display for CFHeaderSyncError {
                 f,
                 "the size of the batch and the requested start height do not align"
             ),
+            CFHeaderSyncError::KnownHeaderMismatch(height) => {
+                write!(
+                    f,
+                    "the filter header at height {height} is not the known one"
+                )
+            }
         }
     }
 }

@@ -676,6 +676,7 @@ mod tests {
                 0,
                 genesis_block(network).block_hash(),
             )),
+            None,
             dialog.clone(),
             1,
             FilterType::Basic,

@@ -94,8 +94,8 @@ pub use {
 
 #[doc(inline)]
 pub use bitcoin::{
-    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::ServiceFlags, Block, BlockHash,
-    FeeRate, Network, ScriptBuf, Transaction, Wtxid,
+    bip158::BlockFilter, bip158::FilterHeader, block::Header, p2p::address::AddrV2,
+    p2p::ServiceFlags, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Wtxid,
 };
 
 pub extern crate tokio;
@@ -399,6 +399,7 @@ struct Config {
     white_list: Vec<TrustedPeer>,
     whitelist_only: bool,
     chain_state: Option<ChainState>,
+    known_filter_headers: Option<(u32, Vec<FilterHeader>)>,
     connection_type: ConnectionType,
     peer_timeout_config: PeerTimeoutConfig,
     filter_type: FilterType,
@@ -414,6 +415,7 @@ impl Default for Config {
             white_list: Default::default(),
             whitelist_only: Default::default(),
             chain_state: Default::default(),
+            known_filter_headers: Default::default(),
             connection_type: Default::default(),
             peer_timeout_config: PeerTimeoutConfig::default(),
             filter_type: FilterType::default(),

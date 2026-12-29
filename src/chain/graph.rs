@@ -436,6 +436,13 @@ impl BlockTree {
         }
     }
 
+    // The filter header of this block has to be requested, even if the filter doesn't.
+    pub(crate) fn require_commitment(&mut self, hash: BlockHash) {
+        if let Some(node) = self.headers.get_mut(&hash) {
+            node.cf_header_assumed = false;
+        }
+    }
+
     pub(crate) fn is_filter_checked(&self, hash: &BlockHash) -> bool {
         if let Some(node) = self.headers.get(hash) {
             return node.filter_checked;

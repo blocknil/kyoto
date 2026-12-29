@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use bitcoin::Network;
+use bitcoin::{bip158::FilterHeader, Network};
 
 use super::{client::Client, node::Node};
 use crate::chain::ChainState;
@@ -82,6 +82,25 @@ impl Builder {
     /// enforce consensus rules on proof of work.
     pub fn chain_state(mut self, state: ChainState) -> Self {
         self.config.chain_state = Some(state);
+        self
+    }
+
+    /// Provide the filter headers of blocks that were synced before, starting at `first_height` and without gaps.
+    /// Filters are then downloaded from the block after the last one on.
+    ///
+    /// The headers of the last 100 of these blocks are requested again and compared, as recommended by
+    /// BIP-157. A peer with a different one is disconnected, with a
+    /// [`Misbehavior::KnownFilterHeaderMismatch`](crate::messages::Misbehavior::KnownFilterHeaderMismatch)
+    /// warning. If this is the case for all peers, the headers provided here may be the wrong ones.
+    ///
+    /// Only the blocks that are part of a [`ChainState::Snapshot`] are considered. If one of these was
+    /// reorganized in the meantime, the filter of the block that replaced it is downloaded.
+    pub fn known_filter_headers(
+        mut self,
+        first_height: u32,
+        headers: impl IntoIterator<Item = FilterHeader>,
+    ) -> Self {
+        self.config.known_filter_headers = Some((first_height, headers.into_iter().collect()));
         self
     }
 

@@ -1,8 +1,8 @@
-//! Which peers are asked for filters, against scripted nodes.
+//! Which filters are requested and from whom, against scripted nodes.
 
 use std::time::Duration;
 
-use bip157::{chain::ChainState, messages::Misbehavior, Client, Warning};
+use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
 
 mod support;
@@ -205,4 +205,166 @@ async fn after_a_pause_a_peer_that_agreed_is_asked() {
     assert!(lag.iter().all(|node| node.filters_wanted().is_empty()));
     let batches = [(0, Some(999)), (1_000, Some(1_200))];
     assert_eq!(agree[asked].filters_wanted(), batches);
+}
+
+// Starts with the headers and filter headers up to `height` of `before`.
+fn start_again(nodes: &[&FakeNode], spare: u8, before: &FakeChain, height: u32) -> Client {
+    let known = before
+        .filter_headers()
+        .into_iter()
+        .take(height as usize + 1);
+    let (node, client) = builder(nodes, spare)
+        .chain_state(ChainState::Snapshot(before.snapshot(height)))
+        .known_filter_headers(0, known)
+        .build();
+    tokio::spawn(node.run());
+    client
+}
+
+fn mismatches(warnings: &[Warning]) -> Vec<u32> {
+    let heights = warnings.iter().filter_map(|warning| match warning {
+        Warning::PeerMisbehaved(Misbehavior::KnownFilterHeaderMismatch { height }) => Some(*height),
+        _ => None,
+    });
+    heights.collect()
+}
+
+#[tokio::test]
+async fn known_filters_are_not_requested_again() {
+    let mut chain = FakeChain::new(300);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start_again(&nodes.each_ref(), 0, &chain, 300);
+    let result = synced(&mut client, chain.headers[300].block_hash()).await;
+    assert_eq!(result.filters, []);
+    for node in &nodes {
+        assert_eq!(node.filters_wanted(), []);
+        // The last 100 are compared with each peer
+        let (start, stop) = (201, Some(300));
+        assert!(node
+            .seen()
+            .contains(&Seen::FilterHeadersWanted { start, stop }));
+    }
+
+    // A day later
+    let before = chain.clone();
+    chain.mine(144, 0);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start_again(&nodes.each_ref(), 0, &before, 300);
+    let result = synced(&mut client, chain.headers[444].block_hash()).await;
+    assert_eq!(result.filters, (301..=444).collect::<Vec<_>>());
+    let sent: Vec<u32> = nodes.iter().flat_map(|node| node.filters_sent()).collect();
+    assert_eq!(sent, result.filters);
+    let new_headers = Seen::FilterHeadersWanted {
+        start: 201,
+        stop: Some(444),
+    };
+    assert!(nodes.iter().all(|node| node.seen().contains(&new_headers)));
+}
+
+#[tokio::test]
+async fn a_peer_with_another_past_is_dropped() {
+    let before = FakeChain::new(300);
+    let mut chain = before.clone();
+    chain.mine(10, 0);
+    // One of them differs where headers are compared, the other one long before
+    let mut lies = [chain.clone(), chain.clone()];
+    lies[0].filters[250].push(1);
+    lies[1].filters[50].push(1);
+    let liars = lies
+        .each_ref()
+        .map(|lie| FakeNode::start(lie, Behavior::default()));
+    let honest = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let nodes: Vec<_> = liars.iter().chain(&honest).collect();
+    let mut client = start_again(&nodes, 2, &before, 300);
+    let result = synced(&mut client, chain.headers[310].block_hash()).await;
+    assert_eq!(result.filters, (301..=310).collect::<Vec<_>>());
+    let mut heights = mismatches(&result.warnings);
+    heights.sort_unstable();
+    assert_eq!(heights, [201, 250]);
+    assert!(liars.iter().all(|node| node.filters_wanted().is_empty()));
+}
+
+#[tokio::test]
+async fn nothing_is_synced_if_all_peers_have_another_past() {
+    let before = FakeChain::new(300);
+    let mut chain = before.clone();
+    chain.mine(10, 0);
+    chain.filters[299].push(1);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start_again(&nodes.each_ref(), 0, &before, 300);
+    // Until the node ends, as there is no other peer
+    while let Some(event) = client.event_rx.recv().await {
+        assert!(matches!(event, Event::ChainUpdate(_)), "{event:?}");
+    }
+    let mut warnings = Vec::new();
+    while let Some(warning) = client.warn_rx.recv().await {
+        warnings.push(warning);
+    }
+    // It may end before the last one has answered
+    let heights = mismatches(&warnings);
+    assert!(!heights.is_empty() && heights.iter().all(|height| *height == 299));
+    assert!(nodes.iter().all(|node| node.filters_wanted().is_empty()));
+}
+
+#[tokio::test]
+async fn known_filter_headers_of_reorganized_blocks_are_ignored() {
+    let before = FakeChain::new(300);
+    let mut chain = before.clone();
+    chain.reorganize(297, 1);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start_again(&nodes.each_ref(), 0, &before, 300);
+    let result = synced(&mut client, chain.headers[301].block_hash()).await;
+    assert_eq!(result.filters, [298, 299, 300, 301]);
+    assert_eq!(mismatches(&result.warnings), []);
+}
+
+// Without their blocks nothing is known about these.
+#[tokio::test]
+async fn known_filter_headers_outside_the_chain_are_ignored() {
+    let chain = FakeChain::new(320);
+    let headers = chain.filter_headers();
+    // From below the first block to above the last one, and only a few
+    for (first, first_compared) in [(150, 210), (290, 290)] {
+        let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+        let snapshot = chain.snapshot(309).headers()[200..].to_vec();
+        let (node, mut client) = builder(&nodes.each_ref(), 0)
+            .chain_state(ChainState::Snapshot(Snapshot::new(snapshot).unwrap()))
+            .known_filter_headers(first, headers[first as usize..].iter().copied())
+            .build();
+        tokio::spawn(node.run());
+        let result = synced(&mut client, chain.headers[320].block_hash()).await;
+        assert_eq!(result.filters, (310..=320).collect::<Vec<_>>());
+        let wanted = Seen::FilterHeadersWanted {
+            start: first_compared,
+            stop: Some(320),
+        };
+        assert!(nodes.iter().all(|node| node.seen().contains(&wanted)));
+    }
+}
+
+#[tokio::test]
+async fn a_rescan_compares_known_filter_headers() {
+    let chain = FakeChain::new(300);
+    let mut lie = chain.clone();
+    lie.filters[250].push(1);
+    // More filters than are known are read again, then none
+    for rescan_from in [220, 300] {
+        let nodes = [&chain, &chain, &lie, &chain].map(|c| FakeNode::start(c, Behavior::default()));
+        let tip = chain.headers[300].block_hash();
+        let (node, mut client) = builder(&nodes.each_ref(), 1)
+            .chain_state(ChainState::Snapshot(chain.snapshot(300)))
+            .known_filter_headers(0, chain.filter_headers())
+            .headers_only_sync()
+            .build();
+        tokio::spawn(node.run());
+        synced(&mut client, tip).await;
+        while client.requester.peer_info().await.unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client.requester.rescan_from(rescan_from).unwrap();
+        let result = synced(&mut client, tip).await;
+        assert_eq!(result.filters, (rescan_from + 1..=300).collect::<Vec<_>>());
+        assert_eq!(mismatches(&result.warnings), [250]);
+    }
 }
