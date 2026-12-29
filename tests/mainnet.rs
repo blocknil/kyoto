@@ -1,0 +1,587 @@
+//! What a sync costs on mainnet, with public nodes. Never part of a normal test run, as it depends on
+//! strangers and takes their bandwidth. By command only, one test at a time:
+//!
+//! `cargo test --release --test mainnet -- --ignored --nocapture --test-threads 1 a_day`
+//!
+//! A proxy on this machine stands between the client and each node. It decrypts, sorts the messages by kind,
+//! encrypts them again, and counts the bytes on the socket to the node. TCP and IP headers are not in it.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::{self, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use bip157::{
+    chain::{ChainState, IndexedHeader},
+    Builder, Client, Event, Network, ServiceFlags, Snapshot, TrustedPeer,
+};
+use bip324::{
+    io::{Payload, Protocol, ProtocolReader, ProtocolWriter},
+    serde, PacketType, Role,
+};
+use bitcoin::{
+    block::Header,
+    consensus::encode::deserialize_hex,
+    hashes::Hash,
+    key::rand::{seq::SliceRandom, thread_rng},
+    p2p::{
+        message::NetworkMessage,
+        message_blockdata::GetHeadersMessage,
+        message_filter::{CFHeaders, GetCFHeaders},
+        message_network::VersionMessage,
+        Address,
+    },
+    BlockHash, FilterHash, FilterHeader, ScriptBuf, WPubkeyHash,
+};
+
+const NAME_SERVERS: [&str; 9] = [
+    "seed.bitcoin.sipa.be",
+    "dnsseed.bluematt.me",
+    "seed.bitcoin.jonasschnelli.ch",
+    "seed.btc.petertodd.net",
+    "seed.bitcoin.sprovoost.nl",
+    "dnsseed.emzy.de",
+    "seed.bitcoin.wiz.biz",
+    "seed.mainnet.achownodes.org",
+    "seed.rustaceanrob.com",
+];
+/// The first block of a difficulty period.
+const START: (u32, &str) = (975_744, "00800820d8d0cab226457cc80a9c4fdc0aa45c33090948b566d001000000000000000000bf9072bf5d103441e0e44e084403b61cebd2303fbfa75b681273e699076b00a47aebf76a7316021700d87f1c");
+const REQUIRED: usize = 3;
+/// How many filter headers are handed in.
+const KNOWN: usize = 100;
+const DAY: usize = 144;
+
+/// What the name servers have for `x849`: the whole chain, witnesses, compact filters and encryption.
+fn wanted() -> ServiceFlags {
+    ServiceFlags::NETWORK
+        | ServiceFlags::WITNESS
+        | ServiceFlags::COMPACT_FILTERS
+        | ServiceFlags::P2P_V2
+}
+
+async fn ask(name_server: &str) -> Vec<SocketAddr> {
+    let name = format!("x{:x}.{name_server}", wanted().to_u64());
+    let found = bip157::tokio::net::lookup_host((name, 8333)).await;
+    let found = found.map(|found| found.filter(SocketAddr::is_ipv4).collect());
+    found.unwrap_or_default()
+}
+
+/// A few nodes of each name server, no two of them in one network.
+async fn nodes() -> Vec<SocketAddr> {
+    let mut nodes = Vec::new();
+    for name_server in NAME_SERVERS {
+        let mut some = ask(name_server).await;
+        some.shuffle(&mut thread_rng());
+        nodes.extend(some.into_iter().take(4));
+    }
+    nodes.shuffle(&mut thread_rng());
+    let mut networks = HashSet::new();
+    nodes.retain(|node| match node.ip() {
+        IpAddr::V4(ip) => networks.insert([ip.octets()[0], ip.octets()[1]]),
+        IpAddr::V6(_) => false,
+    });
+    nodes
+}
+
+/// A connection of the test's own, to learn from nodes what the client should find.
+struct Direct {
+    protocol: Protocol<BufReader<TcpStream>, TcpStream>,
+    services: ServiceFlags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Failure {
+    Connection,
+    Encryption,
+    Answer,
+}
+
+impl Direct {
+    fn connect(node: SocketAddr) -> Result<Self, Failure> {
+        let stream = TcpStream::connect_timeout(&node, Duration::from_secs(5))
+            .map_err(|_| Failure::Connection)?;
+        let timeout = Some(Duration::from_secs(20));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let (network, role) = (Network::Bitcoin, Role::Initiator);
+        let protocol = Protocol::new(network, role, None, None, reader, stream)
+            .map_err(|_| Failure::Encryption)?;
+        let services = ServiceFlags::NONE;
+        let mut direct = Self { protocol, services };
+        let nowhere = Address::new(&([0, 0, 0, 0], 0).into(), services);
+        direct.send(NetworkMessage::Version(VersionMessage {
+            version: 70016,
+            services,
+            timestamp: 0,
+            receiver: nowhere.clone(),
+            sender: nowhere,
+            nonce: 1,
+            user_agent: "/bip157-test/".into(),
+            start_height: 0,
+            relay: false,
+        }))?;
+        direct.services = direct.receive(|message| match message {
+            NetworkMessage::Version(version) => Some(version.services),
+            _ => None,
+        })?;
+        direct.send(NetworkMessage::Verack)?;
+        direct.receive(|message| matches!(message, NetworkMessage::Verack).then_some(()))?;
+        Ok(direct)
+    }
+
+    fn send(&mut self, message: NetworkMessage) -> Result<(), Failure> {
+        let payload = Payload::genuine(serde::serialize(message));
+        let sent = self.protocol.write(&payload);
+        sent.map_err(|_| Failure::Answer)
+    }
+
+    fn receive<T>(&mut self, wanted: impl Fn(NetworkMessage) -> Option<T>) -> Result<T, Failure> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            let payload = self.protocol.read().map_err(|_| Failure::Answer)?;
+            if payload.packet_type() == PacketType::Decoy {
+                continue;
+            }
+            match serde::deserialize(payload.contents()) {
+                Ok(NetworkMessage::Ping(nonce)) => self.send(NetworkMessage::Pong(nonce))?,
+                Ok(message) => {
+                    if let Some(found) = wanted(message) {
+                        return Ok(found);
+                    }
+                }
+                Err(_) => (),
+            }
+        }
+        Err(Failure::Answer)
+    }
+
+    /// All headers from [`START`] on.
+    fn headers(&mut self) -> Result<Vec<Header>, Failure> {
+        let mut headers: Vec<Header> = vec![deserialize_hex(START.1).unwrap()];
+        loop {
+            self.send(NetworkMessage::GetHeaders(GetHeadersMessage {
+                version: 70016,
+                locator_hashes: vec![headers.last().unwrap().block_hash()],
+                stop_hash: BlockHash::all_zeros(),
+            }))?;
+            let more = self.receive(|message| match message {
+                NetworkMessage::Headers(headers) => Some(headers),
+                _ => None,
+            })?;
+            let last = more.len() < 2_000;
+            headers.extend(more);
+            if last {
+                return Ok(headers);
+            }
+        }
+    }
+
+    /// Hash and filter header of the filters of these blocks, `first` being an index in `headers`.
+    fn filters(
+        &mut self,
+        headers: &[Header],
+        mut first: usize,
+    ) -> Result<Vec<(FilterHash, FilterHeader)>, Failure> {
+        let mut filters = Vec::new();
+        while first < headers.len() {
+            let stop = (first + 1_999).min(headers.len() - 1);
+            let stop_hash = headers[stop].block_hash();
+            self.send(NetworkMessage::GetCFHeaders(GetCFHeaders {
+                filter_type: 0,
+                start_height: START.0 + first as u32,
+                stop_hash,
+            }))?;
+            let answer = self.receive(|message| match message {
+                NetworkMessage::CFHeaders(answer) if answer.stop_hash == stop_hash => Some(answer),
+                _ => None,
+            })?;
+            if answer.filter_hashes.len() != stop + 1 - first {
+                return Err(Failure::Answer);
+            }
+            filters.extend(chain_of(&answer));
+            first = stop + 1;
+        }
+        Ok(filters)
+    }
+}
+
+fn chain_of(answer: &CFHeaders) -> Vec<(FilterHash, FilterHeader)> {
+    let mut previous = answer.previous_filter_header;
+    let hashes = answer.filter_hashes.iter();
+    hashes
+        .map(|hash| {
+            previous = hash.filter_header(&previous);
+            (*hash, previous)
+        })
+        .collect()
+}
+
+/// The chain, and what three nodes agree on for its last `blocks` filters.
+struct Agreed {
+    headers: Vec<Header>,
+    filters: Vec<(FilterHash, FilterHeader)>,
+}
+
+impl Agreed {
+    fn from(nodes: &[SocketAddr], blocks: usize) -> Self {
+        let mut answers: Vec<Self> = Vec::new();
+        for node in nodes {
+            let answer = Direct::connect(*node).and_then(|mut direct| {
+                let headers = match answers.first() {
+                    Some(first) => first.headers.clone(),
+                    None => direct.headers()?,
+                };
+                let filters = direct.filters(&headers, headers.len() - blocks)?;
+                Ok(Self { headers, filters })
+            });
+            answers.extend(answer);
+            if answers.len() == REQUIRED {
+                break;
+            }
+        }
+        assert_eq!(answers.len(), REQUIRED, "not enough nodes to compare with");
+        let first = answers.remove(0);
+        assert!(answers.iter().all(|other| other.filters == first.filters));
+        first
+    }
+
+    /// The first `blocks` blocks from [`START`] on.
+    fn snapshot(&self, blocks: usize) -> Snapshot {
+        let headers = self.headers[..blocks].iter().zip(START.0..);
+        Snapshot::new(headers.map(|(header, height)| IndexedHeader {
+            height,
+            header: *header,
+        }))
+        .unwrap()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Filters,
+    FilterHeaders,
+    BlockHeaders,
+    Blocks,
+    #[default]
+    Rest,
+}
+
+impl Kind {
+    fn of(message: &NetworkMessage) -> Self {
+        match message.cmd() {
+            "cfilter" | "getcfilters" => Self::Filters,
+            "cfheaders" | "getcfheaders" => Self::FilterHeaders,
+            "headers" | "getheaders" | "sendheaders" => Self::BlockHeaders,
+            "block" | "getdata" => Self::Blocks,
+            _ => Self::Rest,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    /// On the sockets to all nodes: received, sent.
+    socket: [AtomicU64; 2],
+    kinds: Mutex<BTreeMap<Kind, [u64; 2]>>,
+    /// Hashes of the blocks whose filters came, one entry for each time.
+    filters: Mutex<Vec<BlockHash>>,
+    connections: AtomicU64,
+}
+
+/// Counts what is read and written.
+struct Counted {
+    stream: TcpStream,
+    counts: Arc<Counts>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.stream.read(buffer)?;
+        self.counts.socket[0].fetch_add(read as u64, Relaxed);
+        Ok(read)
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.stream.write(buffer)?;
+        self.counts.socket[1].fetch_add(written as u64, Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Listens in place of `node`, which is dialed when the client comes.
+fn proxy(node: SocketAddr, counts: &Arc<Counts>) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let counts = counts.clone();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let (client, counts) = (client.unwrap(), counts.clone());
+            thread::spawn(move || {
+                let _ = between(&client, node, &counts);
+                let _ = client.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    address
+}
+
+fn between(client: &TcpStream, node: SocketAddr, counts: &Arc<Counts>) -> Option<()> {
+    let stream = TcpStream::connect_timeout(&node, Duration::from_secs(5)).ok()?;
+    counts.connections.fetch_add(1, Relaxed);
+    let counted = || Counted {
+        stream: stream.try_clone().unwrap(),
+        counts: counts.clone(),
+    };
+    let (role, network) = (Role::Initiator, Network::Bitcoin);
+    let from_node = BufReader::new(counted());
+    // Bounded by the client, which hangs up if it takes too long
+    let to_node = Protocol::new(network, role, None, None, from_node, counted()).ok()?;
+    let from_client = BufReader::new(client.try_clone().unwrap());
+    let role = Role::Responder;
+    let writer = client.try_clone().unwrap();
+    let to_client = Protocol::new(network, role, None, None, from_client, writer).ok()?;
+    let (from_node, to_node) = to_node.into_split();
+    let (from_client, to_client) = to_client.into_split();
+    let (client, sent) = (client.try_clone().unwrap(), counts.clone());
+    let node = stream.try_clone().unwrap();
+    thread::spawn(move || {
+        pass_on(from_client, to_node, &sent, 1);
+        let _ = node.shutdown(Shutdown::Both);
+    });
+    pass_on(from_node, to_client, counts, 0);
+    let _ = client.shutdown(Shutdown::Both);
+    Some(())
+}
+
+fn pass_on<R: Read, W: Write>(
+    mut from: ProtocolReader<R>,
+    mut to: ProtocolWriter<W>,
+    counts: &Counts,
+    direction: usize,
+) {
+    while let Ok(payload) = from.read() {
+        let message = serde::deserialize(payload.contents());
+        let genuine = payload.packet_type() == PacketType::Genuine;
+        let kind = match &message {
+            Ok(message) if genuine => Kind::of(message),
+            _ => Kind::Rest,
+        };
+        if let (Ok(NetworkMessage::CFilter(filter)), true) = (&message, genuine) {
+            counts.filters.lock().unwrap().push(filter.block_hash);
+        }
+        // Around the contents: 3 bytes for the length, 1 for the kind of packet, 16 for the authentication
+        let size = payload.contents().len() as u64 + 20;
+        counts.kinds.lock().unwrap().entry(kind).or_default()[direction] += size;
+        if to.write(&payload).is_err() {
+            return;
+        }
+    }
+}
+
+/// Made up, but as many as a wallet looks for.
+fn scripts() -> Vec<ScriptBuf> {
+    let hashes = (0..200u32).map(|n| WPubkeyHash::hash(&n.to_be_bytes()));
+    hashes.map(|hash| ScriptBuf::new_p2wpkh(&hash)).collect()
+}
+
+struct Cost {
+    received: u64,
+    sent: u64,
+}
+
+/// Catches up from the block `behind` blocks before the last one of `agreed`, and checks each filter.
+async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usize) -> Cost {
+    let counts = Arc::new(Counts::default());
+    let peers = nodes.iter().map(|node| {
+        let mut peer = TrustedPeer::from_socket_addr(proxy(*node, &counts));
+        peer.set_services(wanted());
+        peer
+    });
+    let blocks = agreed.headers.len() - behind;
+    let filters = agreed.filters.len() - behind;
+    let known = agreed.filters[filters - KNOWN..filters].iter();
+    let (node, client) = Builder::new(Network::Bitcoin)
+        .add_peers(peers)
+        .whitelist_only()
+        .required_peers(REQUIRED as u8)
+        .handshake_timeout(Duration::from_secs(5))
+        .response_timeout(Duration::from_secs(20))
+        .chain_state(ChainState::Snapshot(agreed.snapshot(blocks)))
+        .known_filter_headers(
+            START.0 + (blocks - KNOWN) as u32,
+            known.map(|(_, header)| *header),
+        )
+        .fetch_witness_data()
+        .build();
+    let started = Instant::now();
+    tokio::spawn(node.run());
+    let Client {
+        requester,
+        mut event_rx,
+        mut warn_rx,
+        ..
+    } = client;
+    let (mut read, mut matches) = (Vec::new(), 0);
+    let mut warnings = Vec::new();
+    let tip = loop {
+        let event = tokio::select! {
+            event = event_rx.recv() => event.expect("no more nodes to go to"),
+            Some(warning) = warn_rx.recv() => {
+                warnings.push(warning.to_string());
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(120)) => panic!("nothing came for a while: {warnings:?}"),
+        };
+        match event {
+            Event::IndexedFilter(filter) => {
+                let (height, block) = (filter.height(), filter.block_hash());
+                if filter.contains_any(&scripts()) {
+                    requester.get_block(block).await.unwrap();
+                    matches += 1;
+                }
+                read.push((height, block, FilterHash::hash(&filter.into_contents())));
+            }
+            Event::FiltersSynced(update) => break update.tip(),
+            Event::ChainUpdate(_) => (),
+        }
+    };
+    let took = started.elapsed();
+    requester.shutdown().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let kinds = counts.kinds.lock().unwrap().clone();
+    let on_wire = counts.filters.lock().unwrap().clone();
+    let [received, sent] = [0, 1].map(|direction| counts.socket[direction].load(Relaxed));
+    println!(
+        "RESULT {what}: {} blocks in {} s, {received} bytes received, {sent} sent",
+        read.len(),
+        took.as_secs()
+    );
+    for (kind, [received, sent]) in &kinds {
+        println!("RESULT   {kind:?}: {received} received, {sent} sent");
+    }
+    let sum = |direction: usize| kinds.values().map(|kind| kind[direction]).sum::<u64>();
+    println!(
+        "RESULT   Handshakes: {} received, {} sent",
+        received - sum(0),
+        sent - sum(1)
+    );
+    println!(
+        "RESULT   {} filters on the wire, {} connections, {matches} blocks fetched, warnings: {warnings:?}",
+        on_wire.len(),
+        counts.connections.load(Relaxed),
+    );
+
+    // Each filter once and in order, from the first one missing to the last block
+    let first = START.0 + blocks as u32;
+    let heights: Vec<u32> = read.iter().map(|(height, ..)| *height).collect();
+    assert_eq!(heights, (first..=tip.height()).collect::<Vec<_>>());
+    for ((_, block, filter), n) in read.iter().zip(0..behind) {
+        assert_eq!(*block, agreed.headers[blocks + n].block_hash());
+        assert_eq!(*filter, agreed.filters[filters + n].0);
+    }
+    let once: HashSet<_> = on_wire.iter().collect();
+    assert_eq!(once.len(), on_wire.len(), "filters came more than once");
+    Cost { received, sent }
+}
+
+/// Catches up over so many blocks, and is opened again at once.
+async fn measure(what: &str, blocks: usize) -> [Cost; 2] {
+    let nodes = nodes().await;
+    let agreed = Agreed::from(&nodes, blocks + KNOWN);
+    // Others than those that were just asked
+    let nodes: Vec<_> = nodes.into_iter().rev().collect();
+    [
+        catch_up(what, &nodes, &agreed, blocks).await,
+        catch_up("opened again", &nodes, &agreed, 0).await,
+    ]
+}
+
+fn limit(cost: &Cost, bytes: u64) {
+    let all = cost.received + cost.sent;
+    assert!(all <= bytes, "{all} bytes, more than {bytes}");
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn a_day() {
+    let [day, again] = measure("a day", DAY).await;
+    limit(&day, 3_500_000);
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn a_week() {
+    let [_, again] = measure("a week", 7 * DAY).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn a_month() {
+    let [_, again] = measure("a month", 30 * DAY).await;
+    limit(&again, 200_000);
+}
+
+/// How many of the nodes that each name server gives really encrypt and have filters, three at a time.
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn what_the_name_servers_give() {
+    let reference = nodes().await;
+    let headers = reference.iter().find_map(|node| {
+        let mut direct = Direct::connect(*node).ok()?;
+        direct.headers().ok()
+    });
+    let headers = Arc::new(headers.expect("no node gives headers"));
+    for name_server in NAME_SERVERS {
+        let given = ask(name_server).await;
+        let left = Arc::new(Mutex::new(given.clone()));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let workers = [(); 3].map(|_| {
+            let (left, results, headers) = (left.clone(), results.clone(), headers.clone());
+            thread::spawn(move || loop {
+                let Some(node) = left.lock().unwrap().pop() else {
+                    return;
+                };
+                let result = Direct::connect(node).map(|mut direct| {
+                    let says_so = direct.services.has(wanted());
+                    // Not the newest blocks: a node may lag behind
+                    let headers = &headers[..headers.len() - 10];
+                    let gives = direct.filters(headers, headers.len() - 1).is_ok();
+                    (says_so, gives)
+                });
+                results.lock().unwrap().push(result);
+            })
+        });
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let results = results.lock().unwrap();
+        let failed = |failure| results.iter().filter(|r| **r == Err(failure)).count();
+        let answered = given.len() - failed(Failure::Connection);
+        let good = results.iter().flatten();
+        println!(
+            "RESULT {name_server}: {} given, {answered} answered, {} encrypted, {} say they have all, {} gave a filter header",
+            given.len(),
+            answered - failed(Failure::Encryption),
+            good.clone().filter(|(says_so, _)| *says_so).count(),
+            good.filter(|(_, gives)| *gives).count(),
+        );
+    }
+}
