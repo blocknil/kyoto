@@ -340,6 +340,9 @@ struct Connection {
     /// Bytes of filters, and when the first one came.
     filters: (u64, Option<Instant>),
     last_heard: Instant,
+    /// The names of the last messages, sent (>) or received (<), and whether the node hung up or the client.
+    last_messages: Vec<String>,
+    hung_up_by_node: Option<bool>,
     ended: Option<Instant>,
 }
 
@@ -452,6 +455,8 @@ fn between(client: &TcpStream, node: SocketAddr, counts: &Arc<Counts>) -> Option
             stray_headers: 0,
             filters: (0, None),
             last_heard: now,
+            last_messages: Vec::new(),
+            hung_up_by_node: None,
             ended: None,
         });
         connections.len() - 1
@@ -490,9 +495,15 @@ fn carry(
     let node = stream.try_clone().unwrap();
     thread::spawn(move || {
         pass_on(from_client, to_node, &sent, connection, 1);
+        sent.note(connection, |c| {
+            c.hung_up_by_node = c.hung_up_by_node.or(Some(false))
+        });
         let _ = node.shutdown(Shutdown::Both);
     });
     pass_on(from_node, to_client, counts, connection, 0);
+    counts.note(connection, |c| {
+        c.hung_up_by_node = c.hung_up_by_node.or(Some(true))
+    });
     let _ = client.shutdown(Shutdown::Both);
     Some(())
 }
@@ -513,6 +524,16 @@ fn pass_on<R: Read, W: Write>(
         };
         if let (Ok(NetworkMessage::CFilter(filter)), true) = (&message, genuine) {
             counts.filters.lock().unwrap().push(filter.block_hash);
+        }
+        if let Ok(message) = &message {
+            counts.note(connection, |c| {
+                let name = format!("{}{}", ["<", ">"][direction], message.cmd());
+                if name != "<cfilter" || c.last_messages.last() != Some(&name) {
+                    c.last_messages.push(name);
+                }
+                let old = c.last_messages.len().saturating_sub(6);
+                c.last_messages.drain(..old);
+            });
         }
         if direction == 0 {
             counts.note(connection, |c| {
@@ -708,7 +729,7 @@ async fn catch_up(
     for c in &connections {
         let at = |time: Instant| time.saturating_duration_since(started).as_secs_f32();
         println!(
-            "RESULT   Node: {:.0} kB of filters per second ({} bytes), dialed at {:.1}, encrypted at {:.1?}, last heard {:.1}, ended {:.1?} of {:.1}, height {:?}, {} stray headers",
+            "RESULT   Node: {:.0} kB of filters per second ({} bytes), dialed at {:.1}, encrypted at {:.1?}, last heard {:.1}, ended {:.1?} of {:.1}, height {:?}, {} stray headers, by the node: {:?}, last messages {}",
             speed(c),
             c.filters.0,
             at(c.started),
@@ -718,6 +739,8 @@ async fn catch_up(
             at(finished),
             c.height,
             c.stray_headers,
+            c.hung_up_by_node,
+            c.last_messages.join(" "),
         );
     }
 
