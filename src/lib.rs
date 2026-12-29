@@ -381,7 +381,7 @@ impl From<SocketAddr> for Socks5Proxy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NodeState {
     // We are behind on block headers according to our peers.
     Behind,

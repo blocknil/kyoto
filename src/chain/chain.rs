@@ -329,6 +329,12 @@ impl Chain {
         request.is_some_and(|request| asked == (request.start_height, request.stop_hash))
     }
 
+    // Has this peer answered the latest request, while others have not
+    pub(crate) fn has_answered(&self, peer_id: PeerId) -> bool {
+        let pending = self.request_state.pending_batch.as_ref();
+        pending.is_some_and(|(peers, _)| peers.contains(&peer_id))
+    }
+
     // Are the compact filter headers caught up to the header chain
     pub(crate) fn is_cf_headers_synced(&self) -> bool {
         self.header_chain.filter_headers_synced()

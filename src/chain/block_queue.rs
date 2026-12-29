@@ -1,31 +1,22 @@
-use std::{
-    collections::{HashSet, VecDeque},
-    time::Duration,
-};
+use std::collections::{HashSet, VecDeque};
 
 use bitcoin::BlockHash;
-use tokio::{sync::oneshot, time::Instant};
+use tokio::sync::oneshot;
 
 use crate::{error::FetchBlockError, messages::ClientRequest, BlockType, IndexedBlock};
-
-const RETRY_PADDING: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(crate) struct BlockQueue {
     queue: VecDeque<Request>,
     want: Option<Request>,
-    last_req: Instant,
-    spam_limit: Duration,
     completed: HashSet<BlockHash>,
 }
 
 impl BlockQueue {
-    pub(crate) fn new(response_timeout: Duration) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             queue: VecDeque::new(),
             want: None,
-            last_req: Instant::now(),
-            spam_limit: response_timeout + RETRY_PADDING,
             completed: HashSet::new(),
         }
     }
@@ -35,26 +26,13 @@ impl BlockQueue {
         self.queue.push_front(request)
     }
 
+    // The block to ask for, until it arrives
     pub(crate) fn pop(&mut self) -> Option<(BlockHash, Option<BlockType>)> {
-        match self.want.as_mut() {
-            Some(request) => {
-                if self.last_req.elapsed() < self.spam_limit {
-                    None
-                } else {
-                    self.last_req = Instant::now();
-                    Some((request.hash, request.block_type))
-                }
-            }
-            None => {
-                self.last_req = Instant::now();
-                let request = self.queue.pop_back();
-                let next = request
-                    .as_ref()
-                    .map(|request| (request.hash, request.block_type));
-                self.want = request;
-                next
-            }
+        if self.want.is_none() {
+            self.want = self.queue.pop_back();
         }
+        let want = self.want.as_ref();
+        want.map(|request| (request.hash, request.block_type))
     }
 
     pub(crate) fn process_block(&mut self, block: &BlockHash) -> ProcessBlockResponse {
@@ -181,14 +159,14 @@ mod test {
     #[test]
     fn test_block_queue() {
         let [hash_1, hash_2, hash_3] = three_block_hashes();
-        let mut queue = BlockQueue::new(Duration::from_secs(5));
+        let mut queue = BlockQueue::new();
         queue.add(hash_1.dummy_request());
         queue.add(hash_2.dummy_request());
         queue.add(hash_3.dummy_request());
         queue.add(hash_1.dummy_request());
         assert_eq!(queue.queue.len(), 4);
         assert_eq!(queue.pop(), Some((hash_1, None)));
-        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.pop(), Some((hash_1, None)));
         assert_eq!(
             queue.want.as_ref().map(|request| request.hash),
             Some(hash_1)
@@ -203,7 +181,7 @@ mod test {
         queue.process_block(&hash_2);
         assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
-        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
         queue.process_block(&hash_2);
         assert!(!queue.complete());
@@ -217,7 +195,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_laggy_peer() {
         let [hash_1, hash_2, hash_3] = three_block_hashes();
-        let mut queue = BlockQueue::new(Duration::from_secs(5));
+        let mut queue = BlockQueue::new();
         queue.add(hash_1.dummy_request());
         queue.add(hash_2.dummy_request());
         queue.add(hash_3.dummy_request());
@@ -239,7 +217,7 @@ mod test {
         queue.process_block(&hash_2);
         assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
-        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
         let response = queue.process_block(&hash_2);
         assert!(matches!(response, ProcessBlockResponse::LateResponse));
@@ -257,7 +235,7 @@ mod test {
     #[test]
     fn test_blocks_removed() {
         let [hash_1, hash_2, hash_3] = three_block_hashes();
-        let mut queue = BlockQueue::new(Duration::from_secs(5));
+        let mut queue = BlockQueue::new();
         let (tx_1, mut rx_1) = oneshot::channel();
         let (tx_2, mut rx_2) = oneshot::channel();
         let (tx_3, mut rx_3) = oneshot::channel();
