@@ -64,6 +64,14 @@ impl FakeChain {
         }
     }
 
+    /// The blocks up to `height`.
+    pub fn up_to(&self, height: u32) -> Self {
+        Self {
+            headers: self.headers[..=height as usize].to_vec(),
+            filters: self.filters[..=height as usize].to_vec(),
+        }
+    }
+
     /// Replaces the blocks above `height` with one more than there were.
     pub fn reorganize(&mut self, height: u32, branch: u8) {
         let replaced = self.height() - height;
@@ -136,7 +144,7 @@ pub enum Seen {
 #[derive(Debug, Clone)]
 pub struct FakeNode {
     pub address: SocketAddr,
-    chain: Arc<Mutex<FakeChain>>,
+    chain: Arc<Mutex<Arc<FakeChain>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
 }
@@ -146,7 +154,7 @@ impl FakeNode {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let node = Self {
             address: listener.local_addr().unwrap(),
-            chain: Arc::new(Mutex::new(chain.clone())),
+            chain: Arc::new(Mutex::new(Arc::new(chain.clone()))),
             seen: Arc::default(),
             connections: Arc::default(),
         };
@@ -192,7 +200,7 @@ impl FakeNode {
 
     /// Takes on this chain without a word.
     pub fn take_on(&self, chain: &FakeChain) {
-        *self.chain.lock().unwrap() = chain.clone();
+        *self.chain.lock().unwrap() = Arc::new(chain.clone());
     }
 
     /// Takes on this chain and announces its last block.

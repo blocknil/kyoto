@@ -1,6 +1,6 @@
 //! Which filters are requested and from whom, against scripted nodes.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
@@ -502,4 +502,134 @@ async fn a_block_that_is_not_agreed_on_has_to_wait() {
 fn misbehaved(warnings: &[Warning]) -> Vec<&Warning> {
     let misbehaved = |warning: &&Warning| matches!(warning, Warning::PeerMisbehaved(_));
     warnings.iter().filter(misbehaved).collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    Rescan,
+    RescanNearTip,
+    NewBlock,
+    NewBlockAndRescan,
+}
+
+// Opened again `behind` blocks later, with peers that answer at different speeds. Returns what went wrong.
+async fn opened_again(
+    all_blocks: Arc<FakeChain>,
+    known: u32,
+    behind: u32,
+    then: Then,
+    delays: [u64; 3],
+) -> Option<String> {
+    let case = format!("{known} known, {behind} behind, {then:?}, {delays:?}");
+    let before = all_blocks.up_to(known);
+    let mut chain = all_blocks.up_to(known + behind);
+    let nodes = delays.map(|delay| {
+        let delay = Duration::from_millis(delay);
+        let behavior = Behavior {
+            version_delay: delay,
+            filter_headers_delay: delay,
+            ..Default::default()
+        };
+        FakeNode::start(&chain, behavior)
+    });
+    let first = known.saturating_sub(100);
+    let headers = before.filter_headers()[first as usize..].to_vec();
+    let (node, mut client) = builder(&nodes.each_ref(), 0)
+        .chain_state(ChainState::Snapshot(before.snapshot(known)))
+        .known_filter_headers(first, headers)
+        .headers_only_sync()
+        .build();
+    tokio::spawn(node.run());
+    synced(
+        &mut client,
+        chain.headers[chain.height() as usize].block_hash(),
+    )
+    .await;
+    let mut from = known;
+    let announce = |chain: &mut FakeChain| {
+        chain.mine(1, 0);
+        nodes.iter().for_each(|node| node.announce(chain));
+    };
+    loop {
+        match client.requester.peer_info().await {
+            Ok(peers) if peers.len() >= 3 => break,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(_) => return Some(format!("{case}: the node ended at once")),
+        }
+    }
+    match then {
+        // At once, so that some are asked twice
+        Then::Rescan => (),
+        _ => tokio::time::sleep(Duration::from_secs(1)).await,
+    }
+    match then {
+        Then::Rescan => client.requester.rescan_from(from).unwrap(),
+        Then::RescanNearTip => {
+            from = (known + behind).saturating_sub(4).max(known);
+            client.requester.rescan_from(from).unwrap();
+        }
+        Then::NewBlock => {
+            from = known + behind;
+            announce(&mut chain);
+        }
+        Then::NewBlockAndRescan => {
+            announce(&mut chain);
+            client.requester.rescan_from(known).unwrap();
+        }
+    }
+    let mut filters = Vec::new();
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(20), client.event_rx.recv()).await {
+            Err(_) => break "nothing came",
+            Ok(None) => break "the node ended",
+            Ok(Some(Event::IndexedFilter(filter))) => filters.push(filter.height()),
+            Ok(Some(Event::FiltersSynced(update))) if update.tip().height() == chain.height() => {
+                break "synced"
+            }
+            _ => (),
+        }
+    };
+    let mut warnings = Vec::new();
+    while let Ok(warning) = client.warn_rx.try_recv() {
+        warnings.push(warning);
+    }
+    let complete = filters == (from + 1..=chain.height()).collect::<Vec<_>>();
+    // The rescan is ignored if the block headers of the new block are not there yet
+    let complete = complete || matches!(then, Then::NewBlockAndRescan);
+    let misbehaved = misbehaved(&warnings);
+    let good = end == "synced" && complete && misbehaved.is_empty();
+    (!good).then(|| format!("{case}: {end}, {} filters, {misbehaved:?}", filters.len()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_again_after_any_time() {
+    let all_blocks = Arc::new(FakeChain::new(10_050));
+    let mut wrong = Vec::new();
+    for known in [100, 163, 400, 1_777, 2_016, 3_950] {
+        let mut cases = tokio::task::JoinSet::new();
+        for behind in [
+            0, 1, 37, 100, 101, 144, 432, 1_008, 1_898, 1_899, 1_900, 2_000, 2_500, 4_320, 6_100,
+        ] {
+            for then in [
+                Then::Rescan,
+                Then::RescanNearTip,
+                Then::NewBlock,
+                Then::NewBlockAndRescan,
+            ] {
+                for delays in [[0, 0, 0], [0, 20, 300]] {
+                    cases.spawn(opened_again(
+                        all_blocks.clone(),
+                        known,
+                        behind,
+                        then,
+                        delays,
+                    ));
+                }
+            }
+        }
+        while let Some(case) = cases.join_next().await {
+            wrong.extend(case.unwrap());
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }

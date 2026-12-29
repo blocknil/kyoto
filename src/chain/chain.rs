@@ -194,23 +194,7 @@ impl Chain {
             .request_state
             .last_filter_header_request
             .ok_or(CFHeaderSyncError::UnexpectedCFHeaderMessage)?;
-        if let Some(expected) = request.expected_prev_filter_header {
-            if expected.ne(batch.prev_header()) {
-                // This is an older message and we already have the headers corresponding to this
-                // message
-                if batch.stop_hash().ne(&request.stop_hash)
-                    && self
-                        .header_chain
-                        .iter_data()
-                        .filter_map(|node| node.filter_commitment)
-                        .any(|commit| commit.header.eq(batch.prev_header()))
-                {
-                    return Ok(CFHeaderChanges::AddedToQueue);
-                } else {
-                    return Err(CFHeaderSyncError::PrevHeaderMismatch);
-                }
-            }
-        }
+        // A peer may have been asked more than once. Its answer to an earlier request is not needed anymore.
         if request.stop_hash.ne(&batch.stop_hash()) {
             if self
                 .request_state
@@ -219,6 +203,11 @@ impl Chain {
                 return Ok(CFHeaderChanges::AddedToQueue);
             }
             return Err(CFHeaderSyncError::UnrequestedStophash);
+        }
+        if let Some(expected) = request.expected_prev_filter_header {
+            if expected.ne(batch.prev_header()) {
+                return Err(CFHeaderSyncError::PrevHeaderMismatch);
+            }
         }
         // Check that the start height we requested and the length of the batch are aligned.
         let height_of_stop_hash = self
