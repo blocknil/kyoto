@@ -219,6 +219,7 @@ impl Chain {
             .enough_agree(&agreeing_peers)
         {
             self.push_cf_header_batch(batch, request.stop_hash);
+            self.request_state.agreed_peers = agreeing_peers;
             self.dialog
                 .send_info(Info::CFHeadersAdded(height_of_stop_hash));
             Ok(CFHeaderChanges::Extended)
@@ -281,6 +282,11 @@ impl Chain {
             start_height,
             stop_hash,
         }
+    }
+
+    // The peers that agreed on the latest compact filter headers
+    pub(crate) fn agreed_peers(&self) -> &[PeerId] {
+        &self.request_state.agreed_peers
     }
 
     // Are the compact filter headers caught up to the header chain

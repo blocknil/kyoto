@@ -212,6 +212,8 @@ pub(crate) struct FilterRequestState {
     pub last_filter_request: Option<FilterRequest>,
     pub last_filter_header_request: Option<FilterHeaderRequest>,
     pub pending_batch: Option<(Vec<PeerId>, CFHeaderBatch)>,
+    // The peers that agreed on the last batch, so they are known to have the blocks up to its stop hash.
+    pub agreed_peers: Vec<PeerId>,
     pub agreement_state: FilterHeaderAgreements,
     prev_cf_header_stop_hashes: VecDeque<BlockHash>,
 }
@@ -222,6 +224,7 @@ impl FilterRequestState {
             last_filter_request: None,
             last_filter_header_request: None,
             pending_batch: None,
+            agreed_peers: Vec::new(),
             agreement_state: FilterHeaderAgreements::new(required),
             prev_cf_header_stop_hashes: VecDeque::new(),
         }

@@ -318,6 +318,18 @@ impl PeerMap {
         false
     }
 
+    // Send to a random one of these peers that is still connected, returning true if the message was sent.
+    pub fn send_random_of(&self, peers: &[PeerId], message: MainThreadMessage) -> bool {
+        let connected = peers
+            .iter()
+            .filter_map(|id| self.map.get(id))
+            .filter(|peer| !peer.handle.is_finished());
+        if let Some(peer) = connected.choose(&mut StdRng::from_entropy()) {
+            return deliver(&peer.main_thread_tx, &peer.handle, message);
+        }
+        false
+    }
+
     // Pull a peer from the configuration if we have one. If not, select a random peer from the database,
     // as long as it is not from the same netgroup. If there are no peers in the database, try DNS.
     // When `whitelist_only` is set, only whitelist peers are used.

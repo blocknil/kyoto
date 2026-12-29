@@ -190,7 +190,7 @@ impl Node {
                                     crate::debug!(format!("[{}]: filter headers", peer_thread.nonce));
                                     match self.handle_cf_headers(peer_thread.nonce, cf_headers).await {
                                         Some(response) => {
-                                            self.peer_map.broadcast(response);
+                                            self.send_chain_message(response);
                                         }
                                         None => continue,
                                     }
@@ -235,7 +235,7 @@ impl Node {
                             },
                             ClientMessage::Rescan(height_opt) => {
                                 if let Some(response) = self.rescan(height_opt) {
-                                    self.peer_map.broadcast(response);
+                                    self.send_chain_message(response);
                                 }
                             },
                             ClientMessage::GetBlock(request) => {
@@ -361,6 +361,18 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    // Filters are checked against headers the required peers agreed on, so one copy is enough. A peer
+    // may only be asked for blocks it has, which is known of those that agreed. Peers have to be
+    // compared with each other on anything else, so that goes to all of them.
+    fn send_chain_message(&self, message: MainThreadMessage) {
+        match message {
+            MainThreadMessage::GetFilters(_) => self
+                .peer_map
+                .send_random_of(self.chain.agreed_peers(), message),
+            _ => self.peer_map.broadcast(message),
+        };
     }
 
     // If there are blocks in the queue, we should request them of a random peer
