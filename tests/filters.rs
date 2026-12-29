@@ -20,6 +20,16 @@ fn everything(height: u32) -> Vec<u32> {
     (0..=height).collect()
 }
 
+const BATCH: u32 = 100;
+
+/// The first and the last filter of each request
+fn batches(first: u32, last: u32) -> Vec<(u32, Option<u32>)> {
+    let first = (first..=last).step_by(BATCH as usize);
+    first
+        .map(|first| (first, Some(last.min(first + BATCH - 1))))
+        .collect()
+}
+
 fn start(builder: bip157::Builder, chain: &FakeChain) -> Client {
     let snapshot = ChainState::Snapshot(chain.snapshot(0));
     let (node, client) = builder.chain_state(snapshot).build();
@@ -36,9 +46,9 @@ async fn each_filter_is_sent_by_one_peer() {
     let result = synced(&mut client, chain.headers[1_200].block_hash()).await;
     assert_eq!(result.filters, everything(1_200));
     assert!(nodes.iter().all(|node| node.was_asked_for_filter_headers()));
-    let mut batches: Vec<_> = nodes.iter().flat_map(|n| n.filters_wanted()).collect();
-    batches.sort_unstable();
-    assert_eq!(batches, [(0, Some(999)), (1_000, Some(1_200))]);
+    let mut asked: Vec<_> = nodes.iter().flat_map(|n| n.filters_wanted()).collect();
+    asked.sort_unstable();
+    assert_eq!(asked, batches(0, 1_200));
 
     // One new block: still one filter
     let mut chain = chain;
@@ -111,39 +121,40 @@ async fn replaced(behavior: Behavior, first_missing: u32) -> Vec<Warning> {
     assert_eq!(lags.filters_wanted(), []);
     let mut asked: Vec<_> = agree.iter().flat_map(|n| n.filters_wanted()).collect();
     asked.sort_unstable();
-    let [first, second] = asked[..] else {
-        panic!("not two requests: {asked:?}")
-    };
-    assert_eq!(first, (0, Some(500)));
-    assert!(second.0 <= first_missing, "a filter was skipped");
+    assert_eq!(asked.remove(0), (0, Some(BATCH - 1)));
+    // The rest of that batch, then the others
+    let rest = asked.remove(0);
+    assert!(rest.0 <= first_missing, "a filter was skipped");
+    assert_eq!(rest.1, Some(BATCH - 1));
+    assert_eq!(asked, batches(BATCH, 500));
     result.warnings
 }
 
 #[tokio::test]
 async fn a_peer_that_hangs_up_is_replaced() {
     let behavior = Behavior {
-        hang_up_after: Some(200),
+        hang_up_after: Some(50),
         ..Default::default()
     };
-    replaced(behavior, 200).await;
+    replaced(behavior, 50).await;
 }
 
 #[tokio::test]
 async fn a_peer_that_goes_silent_is_replaced() {
     let behavior = Behavior {
-        silent_after: Some(200),
+        silent_after: Some(50),
         ..Default::default()
     };
-    replaced(behavior, 200).await;
+    replaced(behavior, 50).await;
 }
 
 #[tokio::test]
 async fn a_peer_that_sends_a_wrong_filter_is_replaced() {
     let behavior = Behavior {
-        wrong_filter: Some(200),
+        wrong_filter: Some(50),
         ..Default::default()
     };
-    let warnings = replaced(behavior, 200).await;
+    let warnings = replaced(behavior, 50).await;
     assert!(warnings.contains(&Warning::PeerMisbehaved(Misbehavior::InvalidFilter)));
 }
 
@@ -199,36 +210,31 @@ async fn new_peers_agree_before_they_are_asked() {
     let result = synced(&mut client, chain.headers[500].block_hash()).await;
     assert_eq!(result.filters, everything(500));
     assert_eq!(lags.filters_wanted(), []);
-    let sent: Vec<u32> = stay.iter().flat_map(|node| node.filters_sent()).collect();
-    assert_eq!(sent, everything(500));
+    assert_eq!(sent(&stay), everything(500));
     assert!(stay.iter().all(|node| node.was_asked_for_filter_headers()));
 }
 
 // The client is slow to take the filters. When it goes on, two of the peers that agreed are gone.
 #[tokio::test]
 async fn after_a_pause_a_peer_that_agreed_is_asked() {
-    let mut chain = FakeChain::new(1_200);
-    chain.filters.iter_mut().for_each(|f| f.resize(3_000, 0));
+    let mut chain = FakeChain::new(600);
+    chain.filters.iter_mut().for_each(|f| f.resize(100_000, 0));
     let agree = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
     let lag = [(); 2].map(|_| FakeNode::start(&behind(&chain), Behavior::default()));
     let nodes: Vec<_> = agree.iter().chain(&lag).collect();
     let mut client = start(builder(&nodes, 2).maximum_event_queue_size(0usize), &chain);
-    // Its events are left waiting until the first batch is there
-    let asked = asked(&agree).await;
+    // Its events are left waiting until no more fit
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(agree[asked].filters_sent().len(), 1_000);
-    for (n, node) in agree.iter().enumerate() {
-        if n != asked {
-            node.hang_up();
-        }
-    }
+    assert_eq!(sent(&agree), everything(299));
+    let [stays, leave @ ..] = &agree;
+    let before = stays.filters_wanted().len();
+    leave.iter().for_each(FakeNode::hang_up);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(lag.iter().all(|node| node.seen() == [Seen::Connection]));
-    let result = synced(&mut client, chain.headers[1_200].block_hash()).await;
-    assert_eq!(result.filters, everything(1_200));
+    let result = synced(&mut client, chain.headers[600].block_hash()).await;
+    assert_eq!(result.filters, everything(600));
     assert!(lag.iter().all(|node| node.filters_wanted().is_empty()));
-    let batches = [(0, Some(999)), (1_000, Some(1_200))];
-    assert_eq!(agree[asked].filters_wanted(), batches);
+    assert_eq!(stays.filters_wanted()[before..], batches(300, 600));
 }
 
 // Starts with the headers and filter headers up to `height` of `before`.
@@ -276,8 +282,7 @@ async fn known_filters_are_not_requested_again() {
     let mut client = start_again(&nodes.each_ref(), 0, &before, 300);
     let result = synced(&mut client, chain.headers[444].block_hash()).await;
     assert_eq!(result.filters, (301..=444).collect::<Vec<_>>());
-    let sent: Vec<u32> = nodes.iter().flat_map(|node| node.filters_sent()).collect();
-    assert_eq!(sent, result.filters);
+    assert_eq!(sent(&nodes), result.filters);
     let new_headers = Seen::FilterHeadersWanted {
         start: 201,
         stop: Some(444),
@@ -719,15 +724,16 @@ async fn a_new_peer_doesnt_ask_for_filters_that_are_on_their_way() {
 #[tokio::test]
 async fn empty_headers_dont_ask_for_filters() {
     for messages in [10, 20_000] {
-        let chain = FakeChain::new(300);
+        // One batch
+        let chain = FakeChain::new(90);
         let nodes = [(); 4].map(|_| FakeNode::start(&chain, slow()));
         let mut client = start(builder(&nodes.each_ref(), 1), &chain);
         let asked = asked(&nodes).await;
         nodes[(asked + 1) % 3].send_empty_headers(messages);
-        let result = synced(&mut client, chain.headers[300].block_hash()).await;
-        assert_eq!(result.filters, everything(300));
-        assert_eq!(sent(&nodes), everything(300));
-        assert_eq!(nodes[asked].filters_sent(), everything(300));
+        let result = synced(&mut client, chain.headers[90].block_hash()).await;
+        assert_eq!(result.filters, everything(90));
+        assert_eq!(sent(&nodes), everything(90));
+        assert_eq!(nodes[asked].filters_sent(), everything(90));
     }
 }
 

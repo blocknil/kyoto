@@ -29,7 +29,7 @@ use crate::{
 
 const PEERS: usize = 3;
 const ANSWER_TIME: Duration = Duration::from_secs(20);
-const BATCH_TIME: Duration = Duration::from_secs(5 * 60);
+const BATCH_TIME: Duration = Duration::from_secs(60);
 /// A peer that lacks our newest block and is free is gone by then, if none was replaced before it
 const LAGGING_TIME: Duration = Duration::from_secs(40);
 const TICK: Duration = Duration::from_millis(250);

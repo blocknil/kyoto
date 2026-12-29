@@ -17,7 +17,8 @@ use crate::{chain::BlockHeaderChanges, messages::Event, Dialog, Info};
 use crate::{FilterType, IndexedFilter};
 
 const CF_HEADER_BATCH_SIZE: u32 = 1_999;
-pub(crate) const FILTER_BATCH_SIZE: u32 = 999;
+// A small batch keeps a peer busy for a short time only. While it sends, nothing else can be asked of it.
+pub(crate) const FILTER_BATCH_SIZE: u32 = 99;
 // How many filter headers known from an earlier sync are compared with those of the peers. BIP-157
 // recommends this many.
 const KNOWN_CF_HEADERS_COMPARED: usize = 100;
@@ -1438,7 +1439,7 @@ mod tests {
         };
         for reorg in [false, true] {
             let first = genesis_block(Network::Regtest).header;
-            let headers = mine(&[first], 100, 0);
+            let headers = mine(&[first], 90, 0);
             let genesis = ChainState::Snapshot(Snapshot::genesis(Network::Regtest));
             let mut chain = new_chain(genesis, None, 1);
             chain.sync_chain(headers.clone()).unwrap();
@@ -1446,7 +1447,7 @@ mod tests {
             chain.next_filter_message();
             assert!((0..50).all(|height| send(&mut chain, height)));
             let missing = if reorg {
-                chain.sync_chain(mine(&headers[..20], 81, 1)).unwrap();
+                chain.sync_chain(mine(&headers[..20], 71, 1)).unwrap();
                 21
             } else {
                 chain.clear_filters();

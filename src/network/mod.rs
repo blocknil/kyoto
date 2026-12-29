@@ -53,9 +53,9 @@ const TCP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_PING: Duration = Duration::from_secs(60 * 2);
 // The longest a peer may go without sending a filter while a batch is outstanding
 const MAX_FILTER_RESPONSE_TIME_SEC: Duration = Duration::from_secs(20);
-// The longest a whole batch may take. Without it, a peer that sends a single filter just before each
-// timeout could hold up the sync for hours. A full batch of 20 kB filters fits at 70 kB per second.
-const MAX_FILTER_BATCH_TIME: Duration = Duration::from_secs(60 * 5);
+// The longest a whole batch of `FILTER_BATCH_SIZE` may take. Without it, a peer that sends a single filter just
+// before each timeout could hold up the sync. A full batch of 20 kB filters fits at 34 kB per second.
+const MAX_FILTER_BATCH_TIME: Duration = Duration::from_secs(60);
 
 // These are the parameters of the "tried" and "new" tables
 const B_TRIED: usize = 4;
@@ -830,9 +830,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_filter_rate_limits_whole_batch() {
-        // Filters of 20 kB at 70 kB per second
-        assert_eq!(dropped_after(Duration::from_millis(285)).await, None);
+        // Filters of 20 kB at 34 kB per second
+        assert_eq!(dropped_after(Duration::from_millis(588)).await, None);
         // Always in time for the next filter, but never done with the batch
-        assert_eq!(dropped_after(Duration::from_secs(19)).await, Some(15));
+        assert_eq!(dropped_after(Duration::from_secs(19)).await, Some(3));
     }
 }
