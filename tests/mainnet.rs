@@ -361,18 +361,31 @@ struct Line {
     speed: Option<u64>,
     /// So often, in seconds, all connections are lost, and nothing gets through for a moment.
     drops_out_every: Option<u64>,
+    /// A whole block is wanted while the filters come, as for a payment.
+    payment: bool,
 }
 
 const DROPPED_OUT_FOR: Duration = Duration::from_secs(5);
+/// 3 Mbit/s.
+const FAIR: Line = Line {
+    speed: Some(375_000),
+    drops_out_every: None,
+    payment: false,
+};
 /// 1 Mbit/s.
 const SLOW: Line = Line {
     speed: Some(125_000),
-    drops_out_every: None,
+    ..FAIR
+};
+const SLOW_AND_PAID: Line = Line {
+    payment: true,
+    ..SLOW
 };
 /// 0.5 Mbit/s, and lost once a minute.
 const WEAK: Line = Line {
     speed: Some(62_500),
     drops_out_every: Some(60),
+    ..FAIR
 };
 
 impl Counts {
@@ -624,6 +637,8 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
     let (mut read, mut matches) = (Vec::new(), 0);
     let mut warnings = Vec::new();
     let (mut clients, mut without_progress) = (0, 0);
+    let mut largest = (0, None);
+    let mut payment = None;
     // A client ends when its nodes are used up. The next one goes on from there with others, as long as there
     // is some progress.
     let tip = loop {
@@ -691,7 +706,21 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
                             Err(_) => break Err("a block didn't come"),
                         }
                     }
-                    read.push((height, block, FilterHash::hash(&filter.into_contents())));
+                    let contents = filter.into_contents();
+                    largest = largest.max((contents.len(), Some(block)));
+                    read.push((height, block, FilterHash::hash(&contents)));
+                    // The largest filter is one of a large block
+                    if line.payment && read.len() == 40 {
+                        let (requester, block) = (requester.clone(), largest.1.unwrap());
+                        payment = Some(tokio::spawn(async move {
+                            let asked = Instant::now();
+                            let block = requester.get_block(block);
+                            let block = tokio::time::timeout(Duration::from_secs(300), block).await;
+                            let size =
+                                block.map(|block| block.map(|block| block.block.total_size()));
+                            (asked.elapsed().as_secs_f32(), format!("{size:?}"))
+                        }));
+                    }
                 }
                 // It comes after the block headers for the first time
                 Event::FiltersSynced(update) => {
@@ -706,6 +735,12 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
                 Event::ChainUpdate(_) => (),
             }
         };
+        if let Some(payment) = payment.take() {
+            println!(
+                "RESULT   Whole block, seconds and size: {:?}",
+                payment.await.unwrap()
+            );
+        }
         let _ = requester.shutdown();
         without_progress = if read.len() > before {
             0
@@ -912,6 +947,34 @@ async fn weak_a_week() {
 #[ignore = "talks to public nodes"]
 async fn weak_a_month() {
     let [_, again] = measure("weak a month", 30 * DAY, WEAK).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn fair_two_days() {
+    let [_, again] = measure("fair two days", 2 * DAY, FAIR).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn fair_a_week() {
+    let [_, again] = measure("fair a week", 7 * DAY, FAIR).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn fair_a_month() {
+    let [_, again] = measure("fair a month", 30 * DAY, FAIR).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_two_days_and_a_payment() {
+    let [_, again] = measure("slow two days and a payment", 2 * DAY, SLOW_AND_PAID).await;
     limit(&again, 200_000);
 }
 
