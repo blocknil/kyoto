@@ -757,8 +757,11 @@ async fn catch_up(
         assert_eq!(*block, agreed.headers[blocks + n].block_hash());
         assert_eq!(*filter, agreed.filters[filters + n].0);
     }
-    let once: HashSet<_> = on_wire.iter().collect();
-    assert_eq!(once.len(), on_wire.len(), "filters came more than once");
+    // The one that was on its way when the line dropped out has to come again
+    if line.drops_out_every.is_none() {
+        let once: HashSet<_> = on_wire.iter().collect();
+        assert_eq!(once.len(), on_wire.len(), "filters came more than once");
+    }
     Cost { received, sent }
 }
 
