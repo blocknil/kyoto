@@ -147,6 +147,7 @@ pub struct FakeNode {
     chain: Arc<Mutex<Arc<FakeChain>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl FakeNode {
@@ -157,10 +158,14 @@ impl FakeNode {
             chain: Arc::new(Mutex::new(Arc::new(chain.clone()))),
             seen: Arc::default(),
             connections: Arc::default(),
+            stopped: Arc::default(),
         };
         let this = node.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
+                if this.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
                 let (this, behavior) = (this.clone(), behavior.clone());
                 this.saw(Seen::Connection);
                 thread::spawn(move || this.serve(stream.unwrap(), behavior));
@@ -227,9 +232,16 @@ impl FakeNode {
     }
 
     pub fn hang_up(&self) {
-        for connection in self.connections.lock().unwrap().iter() {
+        for connection in self.connections.lock().unwrap().drain(..) {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// Closes its port as well, for a test with more nodes than a process may have open files.
+    pub fn stop(&self) {
+        self.hang_up();
+        self.stopped.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.address);
     }
 
     fn saw(&self, seen: Seen) {

@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bip157::tokio::sync::Semaphore;
 use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
 
@@ -590,6 +591,7 @@ async fn opened_again(
     while let Ok(warning) = client.warn_rx.try_recv() {
         warnings.push(warning);
     }
+    nodes.iter().for_each(FakeNode::stop);
     let complete = filters == (from + 1..=chain.height()).collect::<Vec<_>>();
     // The rescan is ignored if the block headers of the new block are not there yet
     let complete = complete || matches!(then, Then::NewBlockAndRescan);
@@ -601,6 +603,7 @@ async fn opened_again(
 #[tokio::test(flavor = "multi_thread")]
 async fn opened_again_after_any_time() {
     let all_blocks = Arc::new(FakeChain::new(10_050));
+    let at_once = Arc::new(Semaphore::new(40));
     let mut wrong = Vec::new();
     for known in [100, 163, 400, 1_777, 2_016, 3_950] {
         let mut cases = tokio::task::JoinSet::new();
@@ -614,13 +617,11 @@ async fn opened_again_after_any_time() {
                 Then::NewBlockAndRescan,
             ] {
                 for delays in [[0, 0, 0], [0, 20, 300]] {
-                    cases.spawn(opened_again(
-                        all_blocks.clone(),
-                        known,
-                        behind,
-                        then,
-                        delays,
-                    ));
+                    let (at_once, all_blocks) = (at_once.clone(), all_blocks.clone());
+                    cases.spawn(async move {
+                        let _one_of_them = at_once.acquire().await;
+                        opened_again(all_blocks, known, behind, then, delays).await
+                    });
                 }
             }
         }
