@@ -395,10 +395,13 @@ impl Node {
         }
     }
 
-    // As BIP-157 requires, the peer must have shown the last block of the request or one above it.
+    // As BIP-157 requires, the peer must have shown the last block of the request or one above it. It isn't
+    // asked while another answer or a batch of filters is on its way: peers answer in order, so a slow one
+    // would be dropped before its turn comes.
     fn filter_headers_request(&mut self, peer_id: PeerId) -> Option<MainThreadMessage> {
         if self.state == NodeState::Behind
             || self.headers_only_sync
+            || self.filter_peer == Some(peer_id)
             || self.chain.is_cf_headers_synced()
         {
             return None;
@@ -406,11 +409,16 @@ impl Node {
         let request = self.chain.next_cf_header_message();
         let chain = &self.chain.header_chain;
         let stop_height = chain.height_of_hash_canonical_only(request.stop_hash)?;
-        let shown = self.peer_map.greeted_peer(peer_id)?.shown;
-        let shown_height = shown.and_then(|hash| chain.height_of_hash_canonical_only(hash));
+        let peer = self.peer_map.greeted_peer(peer_id)?;
+        let shown_height = peer
+            .shown
+            .and_then(|hash| chain.height_of_hash_canonical_only(hash));
         // Every peer has the genesis block, and none sends it
-        (shown_height.unwrap_or(0) >= stop_height)
-            .then_some(MainThreadMessage::GetFilterHeaders(request))
+        if shown_height.unwrap_or(0) < stop_height || peer.filter_headers_due.is_some() {
+            return None;
+        }
+        peer.filter_headers_due = Some((request.start_height, request.stop_hash));
+        Some(MainThreadMessage::GetFilterHeaders(request))
     }
 
     fn block_shown(&mut self, peer_id: PeerId, block: BlockHash) {
@@ -422,8 +430,8 @@ impl Node {
         }
     }
 
-    // Ask for block headers until a peer has shown a block as high as the newest one. That may be another
-    // block, as a peer on a branch of the same height is not behind.
+    // Ask for block headers until a peer has shown the newest block. One on another branch of the same height
+    // can't agree on it either.
     fn ask_lagging_peers(&mut self) {
         let chain = &self.chain.header_chain;
         // A peer can't show the block of a checkpoint
@@ -431,12 +439,15 @@ impl Node {
             return;
         }
         let has_newest = |peer: &ManagedPeer| {
-            let shown = peer.shown.and_then(|hash| chain.height_of_hash(hash));
+            let shown = peer.shown;
+            let shown = shown.and_then(|hash| chain.height_of_hash_canonical_only(hash));
             shown.unwrap_or(0) >= chain.height()
         };
         // While the block headers sync, a newer one may arrive any moment
         let ask_at_once = self.state != NodeState::Behind;
-        let (ask, replace) = self.peer_map.lagging(has_newest, ask_at_once);
+        let (ask, replace) = self
+            .peer_map
+            .lagging(has_newest, self.filter_peer, ask_at_once);
         for id in ask {
             let request = MainThreadMessage::GetHeaders(self.headers_request());
             self.peer_map.send_message(id, request);
@@ -630,6 +641,7 @@ impl Node {
                     self.dialog
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                     self.block_queue.remove(&reorgs);
+                    // The filters of the common blocks may come twice now, as the peer doesn't stop
                     self.filter_peer = None;
                     self.peer_map.wait_anew(true);
                 }
@@ -640,6 +652,9 @@ impl Node {
                 self.peer_map.ban(peer_id).await;
                 return Some(MainThreadMessage::Disconnect);
             }
+        }
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            peer.answered = true;
         }
         if let Some(last) = last {
             self.block_shown(peer_id, last);
@@ -653,6 +668,18 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            let answers = |due: &mut (u32, BlockHash)| due.1 == cf_headers.stop_hash;
+            if let Some(asked) = peer.filter_headers_due.take_if(answers) {
+                // Something else is needed by now
+                if !self.chain.is_cf_header_request(asked) {
+                    if let Some(request) = self.filter_headers_request(peer_id) {
+                        self.peer_map.send_message(peer_id, request);
+                    }
+                    return None;
+                }
+            }
+        }
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
@@ -696,6 +723,10 @@ impl Node {
                 let FilterCheck { was_last_in_batch } = potential_message;
                 if was_last_in_batch {
                     self.filter_peer = None;
+                    // Before it may be busy again
+                    if let Some(request) = self.filter_headers_request(peer_id) {
+                        self.peer_map.send_message(peer_id, request);
+                    }
                     self.request_filters();
                 }
                 None

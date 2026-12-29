@@ -45,11 +45,13 @@ use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 const NEW_PEER_SELECT_ATTEMPTS: usize = 20;
 
 // The required peers have to agree on each new block, so one that doesn't show it stops the sync. These are
-// rules of our own, as BIP-157 only asks to disconnect peers with significantly less work: a peer has a
-// minute for a block that arrives while it is connected, which is enough for a block to reach it. One that
-// lags behind when it connects missed the block before, and the client may be waiting for its first sync.
+// rules of our own, as BIP-157 only asks to disconnect peers with significantly less work.
 const ASK_LAGGING_PEER_EVERY: Duration = Duration::from_secs(10);
-const PATIENCE_FOR_NEW_BLOCK: Duration = Duration::from_secs(60);
+// For a block that arrives while the peer is connected. An honest peer normally has it within seconds, and a
+// client that hears nothing may give up after a minute.
+const PATIENCE_FOR_NEW_BLOCK: Duration = Duration::from_secs(30);
+// For a peer that lags behind when it connects. It missed the block before, and the client may be waiting for
+// its first sync.
 const PATIENCE_AT_GREETING: Duration = Duration::from_secs(10);
 
 fn deliver(
@@ -81,6 +83,10 @@ pub(crate) struct ManagedPeer {
     greeted: Option<Instant>,
     // The newest block it has sent in a `headers` or `inv` message
     pub(crate) shown: Option<BlockHash>,
+    // Whether it has sent block headers, if only an empty message
+    pub(crate) answered: bool,
+    // The first height and the last block of the filter headers that it still has to send
+    pub(crate) filter_headers_due: Option<(u32, BlockHash)>,
     // Since when it has not shown the newest block, and when it was last asked for it
     lags: Option<(Instant, Option<Instant>)>,
     // Whether a new block has arrived since it is connected
@@ -271,6 +277,8 @@ impl PeerMap {
                 handle,
                 greeted: None,
                 shown: None,
+                answered: false,
+                filter_headers_due: None,
                 lags: None,
                 new_block: false,
             },
@@ -318,13 +326,16 @@ impl PeerMap {
     pub fn lagging(
         &mut self,
         has_newest: impl Fn(&ManagedPeer) -> bool,
+        busy: Option<PeerId>,
         ask_at_once: bool,
     ) -> (Vec<PeerId>, Option<PeerId>) {
         // A block that only one peer knows may be kept back from the others on purpose
         let widely_known = self.greeted().filter(|(_, p)| has_newest(p)).count() > 1;
         let (now, mut ask, mut replace) = (Instant::now(), Vec::new(), None);
         for (id, peer) in self.greeted() {
-            if has_newest(peer) {
+            // Peers answer in order: a busy one is done with its filters first. For the first answer it has as
+            // long as for any other.
+            if has_newest(peer) || busy == Some(id) || !peer.answered {
                 peer.lags = None;
                 continue;
             }
@@ -663,6 +674,8 @@ mod tests {
             handle: tokio::spawn(std::future::pending()),
             greeted: None,
             shown: has_newest.then(BlockHash::all_zeros),
+            answered: true,
+            filter_headers_due: None,
             lags: None,
             new_block: false,
         };
@@ -675,7 +688,7 @@ mod tests {
         let started = Instant::now();
         let mut replaced = Vec::new();
         while started.elapsed() < Duration::from_secs(seconds) && replaced.len() < most {
-            if let (_, Some(id)) = peers.lagging(|peer| peer.shown.is_some(), true) {
+            if let (_, Some(id)) = peers.lagging(|peer| peer.shown.is_some(), None, true) {
                 replaced.push((id.0, started.elapsed().as_secs()));
                 peers.map.remove(&id);
             }
@@ -693,7 +706,7 @@ mod tests {
             peers.wait_anew(true);
             let mut asked = Vec::new();
             for second in 0..=25 {
-                let (ask, replace) = peers.lagging(|peer| peer.shown.is_some(), ask_at_once);
+                let (ask, replace) = peers.lagging(|peer| peer.shown.is_some(), None, ask_at_once);
                 assert_eq!(replace, None);
                 assert!(ask.is_empty() || ask == [PeerId(2)]);
                 asked.extend(ask.iter().map(|_| second));
@@ -716,8 +729,28 @@ mod tests {
         assert_eq!(replaced(&mut peers, 9, 300).await, [(3, 10)]);
     }
 
+    // It answers after its filters, or hasn't answered for the first time yet.
     #[tokio::test(start_paused = true)]
-    async fn a_peer_has_a_minute_for_a_new_block() {
+    async fn a_busy_peer_is_not_lagging() {
+        let mut peers = peer_map();
+        greets(&mut peers, 1, true);
+        greets(&mut peers, 2, true);
+        greets(&mut peers, 3, false);
+        greets(&mut peers, 4, false);
+        peers.map.get_mut(&PeerId(4)).unwrap().answered = false;
+        for _ in 0..100 {
+            let lagging = peers.lagging(|p| p.shown.is_some(), Some(PeerId(3)), true);
+            assert_eq!(lagging, (Vec::new(), None));
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        peers.map.get_mut(&PeerId(4)).unwrap().answered = true;
+        let mut replaced = replaced(&mut peers, 9, 300).await;
+        replaced.sort_unstable_by_key(|(_, after)| *after);
+        assert_eq!(replaced.iter().map(|r| r.1).collect::<Vec<_>>(), [10, 20]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_has_30_seconds_for_a_new_block() {
         let mut peers = peer_map();
         greets(&mut peers, 1, true);
         greets(&mut peers, 2, true);
@@ -727,12 +760,12 @@ mod tests {
         peers.wait_anew(true);
         // One at a time
         let replaced = replaced(&mut peers, 9, 300).await;
-        assert_eq!(replaced.iter().map(|r| r.1).collect::<Vec<_>>(), [60, 120]);
+        assert_eq!(replaced.iter().map(|r| r.1).collect::<Vec<_>>(), [30, 60]);
     }
 
     // The first peer has found a block and tells nobody else, so all honest peers lag, also each new one.
     #[tokio::test(start_paused = true)]
-    async fn a_block_that_is_kept_back_costs_one_peer_a_minute() {
+    async fn a_block_that_is_kept_back_costs_two_peers_a_minute() {
         let mut peers = peer_map();
         for id in 1..=3 {
             greets(&mut peers, id, false);
@@ -742,7 +775,7 @@ mod tests {
         peers.wait_anew(true);
         for id in 4..14 {
             let (_, seconds) = replaced(&mut peers, 1, 100).await[0];
-            assert!(seconds >= 60, "{seconds}");
+            assert!(seconds >= 30, "{seconds}");
             assert!(peers.map.contains_key(&PeerId(1)));
             greets(&mut peers, id, false);
         }

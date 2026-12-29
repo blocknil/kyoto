@@ -134,6 +134,7 @@ pub struct Behavior {
     pub version_delay: Duration,
     /// Answers requests for block headers, but with nothing.
     pub no_headers: bool,
+    pub headers_delay: Duration,
     /// Before each filter.
     pub filter_delay: Duration,
     pub filter_headers_delay: Duration,
@@ -311,6 +312,7 @@ impl FakeNode {
                     let mut locators = request.locator_hashes.iter();
                     let known = locators.find_map(|hash| chain.height_of(*hash));
                     let next = chain.headers.iter().skip(known.unwrap_or(0) as usize + 1);
+                    thread::sleep(behavior.headers_delay);
                     let mut headers: Vec<_> = next.take(2_000).copied().collect();
                     if behavior.no_headers {
                         headers.clear();

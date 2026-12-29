@@ -323,6 +323,12 @@ impl Chain {
         &self.request_state.agreed_peers
     }
 
+    // Is this the first height and the last block of the latest request for compact filter headers
+    pub(crate) fn is_cf_header_request(&self, asked: (u32, BlockHash)) -> bool {
+        let request = self.request_state.last_filter_header_request;
+        request.is_some_and(|request| asked == (request.start_height, request.stop_hash))
+    }
+
     // Are the compact filter headers caught up to the header chain
     pub(crate) fn is_cf_headers_synced(&self) -> bool {
         self.header_chain.filter_headers_synced()

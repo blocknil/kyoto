@@ -508,6 +508,7 @@ fn misbehaved(warnings: &[Warning]) -> Vec<&Warning> {
 enum Then {
     Rescan,
     RescanNearTip,
+    RescanBelowTheKnown,
     NewBlock,
     NewBlockAndRescan,
 }
@@ -520,13 +521,14 @@ async fn opened_again(
     then: Then,
     delays: [u64; 3],
 ) -> Option<String> {
+    let slow = delays.iter().any(|delay| *delay >= 1_000);
     let case = format!("{known} known, {behind} behind, {then:?}, {delays:?}");
     let before = all_blocks.up_to(known);
     let mut chain = all_blocks.up_to(known + behind);
     let nodes = delays.map(|delay| {
         let delay = Duration::from_millis(delay);
         let behavior = Behavior {
-            version_delay: delay,
+            version_delay: if slow { Duration::ZERO } else { delay },
             filter_headers_delay: delay,
             ..Default::default()
         };
@@ -538,6 +540,12 @@ async fn opened_again(
         .chain_state(ChainState::Snapshot(before.snapshot(known)))
         .known_filter_headers(first, headers)
         .headers_only_sync()
+        // Twice to three times what the slowest answer takes
+        .response_timeout(Duration::from_secs(if delays.contains(&8_000) {
+            20
+        } else {
+            5
+        }))
         .build();
     tokio::spawn(node.run());
     synced(
@@ -568,6 +576,10 @@ async fn opened_again(
             from = (known + behind).saturating_sub(4).max(known);
             client.requester.rescan_from(from).unwrap();
         }
+        Then::RescanBelowTheKnown => {
+            from = known.saturating_sub(250);
+            client.requester.rescan_from(from).unwrap();
+        }
         Then::NewBlock => {
             from = known + behind;
             announce(&mut chain);
@@ -579,7 +591,7 @@ async fn opened_again(
     }
     let mut filters = Vec::new();
     let end = loop {
-        match tokio::time::timeout(Duration::from_secs(20), client.event_rx.recv()).await {
+        match tokio::time::timeout(Duration::from_secs(40), client.event_rx.recv()).await {
             Err(_) => break "nothing came",
             Ok(None) => break "the node ended",
             Ok(Some(Event::IndexedFilter(filter))) => filters.push(filter.height()),
@@ -608,23 +620,25 @@ async fn opened_again(
     })
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn opened_again_after_any_time() {
+async fn opened_again_in_each_case(
+    known: &[u32],
+    behind: &[u32],
+    delays: &[[u64; 3]],
+    cases_at_once: usize,
+) {
     let all_blocks = Arc::new(FakeChain::new(10_050));
-    let at_once = Arc::new(Semaphore::new(40));
-    let mut wrong = Vec::new();
-    for known in [100, 163, 400, 1_777, 2_016, 3_950] {
-        let mut cases = tokio::task::JoinSet::new();
-        for behind in [
-            0, 1, 37, 100, 101, 144, 432, 1_008, 1_898, 1_899, 1_900, 2_000, 2_500, 4_320, 6_100,
-        ] {
+    let at_once = Arc::new(Semaphore::new(cases_at_once));
+    let mut cases = tokio::task::JoinSet::new();
+    for &known in known {
+        for &behind in behind {
             for then in [
                 Then::Rescan,
                 Then::RescanNearTip,
+                Then::RescanBelowTheKnown,
                 Then::NewBlock,
                 Then::NewBlockAndRescan,
             ] {
-                for delays in [[0, 0, 0], [0, 20, 300]] {
+                for &delays in delays {
                     let (at_once, all_blocks) = (at_once.clone(), all_blocks.clone());
                     cases.spawn(async move {
                         let _one_of_them = at_once.acquire().await;
@@ -633,11 +647,36 @@ async fn opened_again_after_any_time() {
                 }
             }
         }
-        while let Some(case) = cases.join_next().await {
-            wrong.extend(case.unwrap());
-        }
+    }
+    let mut wrong = Vec::new();
+    while let Some(case) = cases.join_next().await {
+        wrong.extend(case.unwrap());
     }
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_again_after_any_time() {
+    let behind = [
+        0, 1, 37, 100, 101, 144, 432, 1_008, 1_898, 1_899, 1_900, 2_000, 2_500, 4_320, 6_100,
+    ];
+    let known = [100, 163, 400, 1_777, 2_016, 3_950];
+    opened_again_in_each_case(&known, &behind, &[[0, 0, 0], [0, 20, 300]], 40).await;
+}
+
+// As over a slow connection: one, two or all peers take seconds for an answer with filter headers.
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_again_with_slow_peers() {
+    let delays = [
+        [2_500, 0, 0],
+        [0, 100, 2_500],
+        [0, 2_500, 2_500],
+        [2_500, 2_500, 2_500],
+        [0, 1_000, 8_000],
+        [8_000, 8_000, 8_000],
+    ];
+    let behind = [0, 144, 1_898, 2_500, 4_320];
+    opened_again_in_each_case(&[300, 2_016], &behind, &delays, 60).await;
 }
 
 fn slow() -> Behavior {
@@ -912,32 +951,100 @@ async fn filters_wait_for_all_filter_headers() {
     }
 }
 
-// Two blocks of the same height. A peer on the other branch is not behind, so it stays.
+// Two blocks of the same height. A peer on the other branch can't agree on ours, so another one takes its place.
 #[tokio::test]
-async fn a_peer_on_another_branch_is_not_replaced() {
+async fn a_peer_on_another_branch_is_replaced() {
     let common = FakeChain::new(50);
     let (mut one, mut other) = (common.clone(), common);
     one.mine(1, 1);
     other.mine(1, 2);
-    for branches in [[&one, &one, &other], [&one, &other, &other]] {
-        let nodes = branches.map(|chain| FakeNode::start(chain, Behavior::default()));
-        let spare = FakeNode::start(&one, Behavior::default());
-        let [a, b, c] = &nodes;
-        let mut client = start(builder(&[a, b, c, &spare], 1), &one);
-        // Longer than a lagging peer would have
-        tokio::time::sleep(Duration::from_secs(12)).await;
-        assert_eq!(spare.seen(), []);
-        assert!(nodes.iter().all(|node| connections(node) == 1));
-        assert!(!nodes.iter().any(FakeNode::asked_too_early));
-        // The next block decides
-        let mut longer = other.clone();
-        longer.mine(1, 2);
-        nodes.iter().for_each(|node| node.announce(&longer));
-        let result = synced(&mut client, longer.headers[52].block_hash()).await;
-        assert_eq!(result.filters.last(), Some(&52));
-        assert!(!result.warnings.contains(&LAGS));
-        assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+    let nodes = [&one, &one, &other, &one].map(|c| FakeNode::start(c, Behavior::default()));
+    let mut client = start(builder(&nodes.each_ref(), 1), &one);
+    let started = Instant::now();
+    let result = synced(&mut client, one.headers[51].block_hash()).await;
+    assert_eq!(result.filters, everything(51));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(result.warnings.iter().filter(|w| **w == LAGS).count(), 1);
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+    assert!(!nodes.iter().any(FakeNode::asked_too_early));
+}
+
+// The client heard of the losing branch first, from one peer. The honest ones are on the other branch, so are
+// those that take their place: one every 30 seconds until the next block decides.
+#[tokio::test]
+async fn on_the_losing_branch() {
+    let common = FakeChain::new(50);
+    let (mut losing, mut winning) = (common.clone(), common);
+    losing.mine(1, 1);
+    winning.mine(1, 2);
+    let one = FakeNode::start(&losing, Behavior::default());
+    let others = [(); 7].map(|_| FakeNode::start(&winning, Behavior::default()));
+    let nodes: Vec<_> = [&one].into_iter().chain(&others).collect();
+    let mut client = start(builder(&nodes, 5), &losing);
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    let used = others.iter().filter(|node| connections(node) > 0).count();
+    assert_eq!(used, 4, "two connected, and two replaced");
+    winning.mine(1, 2);
+    nodes.iter().for_each(|node| node.announce(&winning));
+    let result = synced(&mut client, winning.headers[52].block_hash()).await;
+    assert_eq!(result.filters, everything(52));
+    assert_eq!(result.warnings.iter().filter(|w| **w == LAGS).count(), 2);
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+}
+
+// A peer answers in order, so the one that sends the filters says nothing about a new block before it is done.
+#[tokio::test]
+async fn a_new_block_doesnt_cost_the_peer_that_sends_the_filters() {
+    for announces_early in [true, false] {
+        let mut chain = FakeChain::new(990);
+        let behavior = Behavior {
+            filter_delay: Duration::from_millis(8),
+            ..Default::default()
+        };
+        let nodes = [(); 6].map(|_| FakeNode::start(&chain, behavior.clone()));
+        let builder = builder(&nodes.each_ref(), 3).response_timeout(Duration::from_secs(3));
+        let mut client = start(builder, &chain);
+        let asked = asked(&nodes).await;
+        chain.mine(1, 0);
+        for (n, node) in nodes.iter().enumerate() {
+            if n != asked || announces_early {
+                node.announce(&chain);
+            } else {
+                node.take_on(&chain);
+            }
+        }
+        let result = synced(&mut client, chain.headers[991].block_hash()).await;
+        assert_eq!(result.filters, everything(991));
+        assert_eq!(
+            sent(&nodes),
+            everything(991),
+            "announces early: {announces_early}"
+        );
+        let connected = nodes.iter().filter(|node| connections(node) > 0).count();
+        assert_eq!(connected, 3, "{:?}", result.warnings);
     }
+}
+
+// Longer than a lagging peer has, but within the time for an answer
+#[tokio::test]
+async fn a_slow_first_answer_is_no_lag() {
+    let chain = FakeChain::new(50);
+    let slow = Behavior {
+        headers_delay: Duration::from_secs(12),
+        ..Default::default()
+    };
+    let behaviors = [
+        Behavior::default(),
+        Behavior::default(),
+        slow,
+        Behavior::default(),
+    ];
+    let nodes = behaviors.map(|behavior| FakeNode::start(&chain, behavior));
+    let builder = builder(&nodes.each_ref(), 1).response_timeout(Duration::from_secs(20));
+    let mut client = start(builder, &chain);
+    let result = synced(&mut client, chain.headers[50].block_hash()).await;
+    assert_eq!(result.filters, everything(50));
+    assert_eq!(nodes[3].seen(), []);
 }
 
 async fn nothing_newer(chain: FakeChain, snapshot: Snapshot) {
@@ -949,7 +1056,7 @@ async fn nothing_newer(chain: FakeChain, snapshot: Snapshot) {
     let tip = chain.headers.last().unwrap().block_hash();
     assert_eq!(synced(&mut client, tip).await.filters, [chain.height()]);
     // Longer than a lagging peer would have
-    tokio::time::sleep(Duration::from_secs(62)).await;
+    tokio::time::sleep(Duration::from_secs(32)).await;
     assert_eq!(nodes[3].seen(), []);
 }
 
