@@ -162,6 +162,8 @@ pub enum Seen {
 pub struct FakeNode {
     pub address: SocketAddr,
     chain: Arc<Mutex<Arc<FakeChain>>>,
+    /// The chains it had before. Bitcoin Core also serves blocks that were replaced within the last 30 days.
+    replaced: Arc<Mutex<Vec<Arc<FakeChain>>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
     stopped: Arc<AtomicBool>,
@@ -175,6 +177,7 @@ impl FakeNode {
         let node = Self {
             address: listener.local_addr().unwrap(),
             chain: Arc::new(Mutex::new(Arc::new(chain.clone()))),
+            replaced: Arc::default(),
             seen: Arc::default(),
             connections: Arc::default(),
             stopped: Arc::default(),
@@ -225,7 +228,18 @@ impl FakeNode {
 
     /// Takes on this chain without a word.
     pub fn take_on(&self, chain: &FakeChain) {
-        *self.chain.lock().unwrap() = Arc::new(chain.clone());
+        let mut current = self.chain.lock().unwrap();
+        let before = std::mem::replace(&mut *current, Arc::new(chain.clone()));
+        self.replaced.lock().unwrap().push(before);
+    }
+
+    // The chain with this block, the current one if possible
+    fn chain_with(&self, block: BlockHash) -> Arc<FakeChain> {
+        let current = self.chain.lock().unwrap().clone();
+        let replaced = self.replaced.lock().unwrap();
+        let mut chains = std::iter::once(&current).chain(replaced.iter().rev());
+        let found = chains.find(|chain| chain.height_of(block).is_some());
+        found.unwrap_or(&current).clone()
     }
 
     /// Takes on this chain and announces the blocks that are new in it.
@@ -322,10 +336,10 @@ impl FakeNode {
                     true
                 }
                 NetworkMessage::GetCFHeaders(request) => {
-                    self.send_filter_headers(&stream, &chain, &behavior, request)
+                    self.send_filter_headers(&stream, &behavior, request)
                 }
                 NetworkMessage::GetCFilters(request) => {
-                    self.send_filters(&stream, &chain, &behavior, request)
+                    self.send_filters(&stream, &behavior, request)
                 }
                 _ => true,
             };
@@ -340,10 +354,10 @@ impl FakeNode {
     fn send_filter_headers(
         &self,
         stream: &TcpStream,
-        chain: &FakeChain,
         behavior: &Behavior,
         request: GetCFHeaders,
     ) -> bool {
+        let chain = &self.chain_with(request.stop_hash);
         let start = request.start_height;
         let stop = chain.height_of(request.stop_hash);
         self.saw(Seen::FilterHeadersWanted { start, stop });
@@ -374,13 +388,8 @@ impl FakeNode {
         !behavior.hang_up_after_filter_headers
     }
 
-    fn send_filters(
-        &self,
-        stream: &TcpStream,
-        chain: &FakeChain,
-        behavior: &Behavior,
-        request: GetCFilters,
-    ) -> bool {
+    fn send_filters(&self, stream: &TcpStream, behavior: &Behavior, request: GetCFilters) -> bool {
+        let chain = &self.chain_with(request.stop_hash);
         let start = request.start_height;
         let stop = chain.height_of(request.stop_hash);
         self.saw(Seen::FiltersWanted { start, stop });

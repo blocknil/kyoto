@@ -758,18 +758,31 @@ async fn another_peer_that_agreed_goes_on_at_once() {
     );
 }
 
-// The last block of the batch that is under way is replaced, so its filter never comes.
-#[tokio::test]
-async fn a_reorg_during_a_batch() {
+async fn reorg_during_a_batch(blocks_before: usize) {
     let mut chain = FakeChain::new(300);
     let nodes = [(); 3].map(|_| FakeNode::start(&chain, slow()));
     let mut client = start(builder(&nodes.each_ref(), 0), &chain);
-    asked(&nodes).await;
+    while sent(&nodes).len() < blocks_before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     chain.reorganize(290, 1);
     nodes.iter().for_each(|node| node.announce(&chain));
     let result = synced(&mut client, chain.headers[301].block_hash()).await;
     assert_eq!(result.filters, everything(301));
     assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+}
+
+// The last block of the batch that is under way is replaced, so its filter never comes. The rest of the batch is
+// requested from another peer while the first one still sends it, so either may send the last filter.
+#[tokio::test]
+async fn a_reorg_during_a_batch() {
+    let mut rounds = tokio::task::JoinSet::new();
+    for round in 0..60 {
+        rounds.spawn(reorg_during_a_batch(20 + round * 4));
+    }
+    while let Some(round) = rounds.join_next().await {
+        round.unwrap();
+    }
 }
 
 // The filters still on their way fit no agreed filter header at that moment, so each time this costs the
