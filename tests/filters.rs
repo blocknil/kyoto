@@ -7,7 +7,11 @@ use std::{
 };
 
 use bip157::tokio::sync::Semaphore;
-use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
+use bip157::{
+    chain::ChainState,
+    messages::{ConnectionFailure, Misbehavior},
+    Client, Event, Snapshot, Warning,
+};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
 
 mod support;
@@ -465,7 +469,7 @@ async fn known_filter_headers_with_new_blocks_above() {
     }
 }
 
-// All of them have the new block, but only one says so while the first batch is under way.
+// Only one of them has the new block while the first batch is under way.
 #[tokio::test]
 async fn a_block_that_is_not_agreed_on_has_to_wait() {
     let mut chain = FakeChain::new(1_200);
@@ -484,8 +488,6 @@ async fn a_block_that_is_not_agreed_on_has_to_wait() {
     asked(&nodes).await;
     chain.mine(1, 0);
     nodes[0].announce(&chain);
-    nodes[1].take_on(&chain);
-    nodes[2].take_on(&chain);
     // The second batch comes nonetheless
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(sent(), 1_201);
@@ -596,8 +598,14 @@ async fn opened_again(
     // The rescan is ignored if the block headers of the new block are not there yet
     let complete = complete || matches!(then, Then::NewBlockAndRescan);
     let misbehaved = misbehaved(&warnings);
-    let good = end == "synced" && complete && misbehaved.is_empty();
-    (!good).then(|| format!("{case}: {end}, {} filters, {misbehaved:?}", filters.len()))
+    let too_early = nodes.iter().any(FakeNode::asked_too_early);
+    let good = end == "synced" && complete && misbehaved.is_empty() && !too_early;
+    (!good).then(|| {
+        format!(
+            "{case}: {end}, {} filters, {misbehaved:?}, {too_early}",
+            filters.len()
+        )
+    })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -802,4 +810,193 @@ async fn filters_stay_in_order_after_a_reorg() {
         }
     }
     assert!(tried > 0, "the hostile peer was never asked");
+}
+
+const LAGS: Warning = Warning::ConnectionFailed(ConnectionFailure::Lagging);
+
+fn connections(node: &FakeNode) -> usize {
+    let connection = |seen: &&Seen| **seen == Seen::Connection;
+    node.seen().iter().filter(connection).count()
+}
+
+#[tokio::test]
+async fn a_peer_that_announces_nothing_is_asked() {
+    let mut chain = FakeChain::new(50);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+    synced(&mut client, chain.headers[50].block_hash()).await;
+    chain.mine(1, 0);
+    nodes[1].take_on(&chain);
+    nodes[2].take_on(&chain);
+    nodes[0].announce(&chain);
+    let announced = Instant::now();
+    let result = synced(&mut client, chain.headers[51].block_hash()).await;
+    assert_eq!(result.filters, [51]);
+    assert!(announced.elapsed() < Duration::from_secs(5));
+    assert!(!nodes.iter().any(FakeNode::asked_too_early));
+}
+
+// It never sends the header of the block, but an `inv` shows as well that it has it.
+#[tokio::test]
+async fn an_inv_shows_a_block() {
+    let mut chain = FakeChain::new(50);
+    let only_inv = Behavior {
+        no_headers: true,
+        ..Default::default()
+    };
+    let nodes = [Behavior::default(), Behavior::default(), only_inv]
+        .map(|behavior| FakeNode::start(&chain, behavior));
+    let mut client = start(builder(&nodes.each_ref(), 0).headers_only_sync(), &chain);
+    synced(&mut client, chain.headers[50].block_hash()).await;
+    while client.requester.peer_info().await.unwrap().len() < 3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    chain.mine(1, 0);
+    nodes[0].announce(&chain);
+    nodes[1].announce(&chain);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    nodes[2].announce_by_inv(&chain);
+    let announced = Instant::now();
+    let result = synced(&mut client, chain.headers[51].block_hash()).await;
+    assert_eq!(result.filters, [51]);
+    assert!(announced.elapsed() < Duration::from_secs(5));
+}
+
+// One peer never has the new block, and the one that was asked for filters leaves. What was agreed on is read
+// nonetheless, and nobody is asked about a block it hasn't shown.
+#[tokio::test]
+async fn agreed_blocks_are_read_while_a_peer_lags() {
+    let mut chain = FakeChain::new(1_500);
+    let behavior = Behavior {
+        filter_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let nodes = [(); 6].map(|_| FakeNode::start(&chain, behavior.clone()));
+    let mut client = start(builder(&nodes.each_ref(), 3), &chain);
+    let asked = asked(&nodes).await;
+    chain.mine(1, 0);
+    nodes[(asked + 1) % 3].announce(&chain);
+    nodes[3..].iter().for_each(|node| node.take_on(&chain));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    nodes[asked].hang_up();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut read = sent(&nodes);
+    read.dedup();
+    assert_eq!(read, everything(1_500));
+    let result = synced(&mut client, chain.headers[1_501].block_hash()).await;
+    assert_eq!(result.filters, everything(1_501));
+    assert_eq!(result.warnings.iter().filter(|w| **w == LAGS).count(), 1);
+    assert!(!nodes.iter().any(FakeNode::asked_too_early));
+}
+
+// The filters wait until all filter headers are agreed on, also if there is more than one batch of these.
+#[tokio::test]
+async fn filters_wait_for_all_filter_headers() {
+    let chain = FakeChain::new(4_500);
+    let behavior = Behavior {
+        filter_headers_delay: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, behavior.clone()));
+    let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+    let result = synced(&mut client, chain.headers[4_500].block_hash()).await;
+    assert_eq!(result.filters, everything(4_500));
+    for node in &nodes {
+        let filters = |seen: &Seen| matches!(seen, Seen::FiltersWanted { .. });
+        let headers = |seen: &Seen| matches!(seen, Seen::FilterHeadersWanted { .. });
+        let seen = node.seen();
+        if let Some(first) = seen.iter().position(filters) {
+            assert!(seen[first..].iter().all(|seen| !headers(seen)));
+        }
+    }
+}
+
+// Two blocks of the same height. A peer on the other branch is not behind, so it stays.
+#[tokio::test]
+async fn a_peer_on_another_branch_is_not_replaced() {
+    let common = FakeChain::new(50);
+    let (mut one, mut other) = (common.clone(), common);
+    one.mine(1, 1);
+    other.mine(1, 2);
+    for branches in [[&one, &one, &other], [&one, &other, &other]] {
+        let nodes = branches.map(|chain| FakeNode::start(chain, Behavior::default()));
+        let spare = FakeNode::start(&one, Behavior::default());
+        let [a, b, c] = &nodes;
+        let mut client = start(builder(&[a, b, c, &spare], 1), &one);
+        // Longer than a lagging peer would have
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(spare.seen(), []);
+        assert!(nodes.iter().all(|node| connections(node) == 1));
+        assert!(!nodes.iter().any(FakeNode::asked_too_early));
+        // The next block decides
+        let mut longer = other.clone();
+        longer.mine(1, 2);
+        nodes.iter().for_each(|node| node.announce(&longer));
+        let result = synced(&mut client, longer.headers[52].block_hash()).await;
+        assert_eq!(result.filters.last(), Some(&52));
+        assert!(!result.warnings.contains(&LAGS));
+        assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+    }
+}
+
+// There is nothing to ask from below the first block, and nobody can show the genesis block.
+#[tokio::test]
+async fn nothing_newer_than_the_first_block() {
+    let chain = FakeChain::new(50);
+    let last = chain.snapshot(50).headers()[50..].to_vec();
+    let last = Snapshot::new(last).unwrap();
+    for (chain, snapshot) in [
+        (chain.up_to(0), chain.snapshot(0)),
+        (chain.clone(), last.clone()),
+    ] {
+        let nodes = [(); 4].map(|_| FakeNode::start(&chain, Behavior::default()));
+        let (node, mut client) = builder(&nodes.each_ref(), 1)
+            .chain_state(ChainState::Snapshot(snapshot))
+            .build();
+        tokio::spawn(node.run());
+        let tip = chain.headers.last().unwrap().block_hash();
+        assert_eq!(synced(&mut client, tip).await.filters, [chain.height()]);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(nodes[3].seen(), []);
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_shows_a_block_but_no_filter_header_is_replaced() {
+    let chain = FakeChain::new(50);
+    let mute = Behavior {
+        filter_headers_delay: Duration::from_secs(300),
+        ..Default::default()
+    };
+    let behaviors = [
+        mute,
+        Behavior::default(),
+        Behavior::default(),
+        Behavior::default(),
+    ];
+    let nodes = behaviors.map(|behavior| FakeNode::start(&chain, behavior));
+    let mut client = start(builder(&nodes.each_ref(), 1), &chain);
+    let started = Instant::now();
+    let result = synced(&mut client, chain.headers[50].block_hash()).await;
+    assert_eq!(result.filters, everything(50));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn a_new_block_during_the_first_sync() {
+    let mut chain = FakeChain::new(6_100);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+    for blocks in 1..=5 {
+        tokio::time::sleep(Duration::from_millis(blocks * 7)).await;
+        chain.mine(1, 0);
+        // Without the header, as Bitcoin Core does when the other side may lack the block before
+        nodes[blocks as usize % 3].announce_by_inv(&chain);
+        nodes.iter().for_each(|node| node.take_on(&chain));
+    }
+    let result = synced(&mut client, chain.headers[6_105].block_hash()).await;
+    assert_eq!(result.filters, everything(6_105));
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+    assert!(!nodes.iter().any(FakeNode::asked_too_early));
 }

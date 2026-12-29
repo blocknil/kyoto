@@ -469,10 +469,12 @@ impl BlockTree {
         self.iter_data().all(|node| node.filter_checked)
     }
 
+    // Starts one block below the tip, so that a peer that has the tip shows it.
     pub(crate) fn locators(&self) -> Vec<BlockHash> {
-        let mut locators = Vec::new();
-        locators.push(self.active_tip.hash);
-        for locator in LOCATOR_INDEX {
+        let below_tip = self.header_at_hash(self.active_tip.hash);
+        let below_tip = below_tip.map_or(self.active_tip.hash, |header| header.prev_blockhash);
+        let mut locators = vec![below_tip];
+        for locator in &LOCATOR_INDEX[1..] {
             let height = self.active_tip.height.checked_sub(*locator);
             match height {
                 Some(height) => match self.block_hash_at_height(height) {
@@ -1052,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn test_locators_start_at_tip() {
+    fn test_locators_start_below_tip() {
         let mut tree = BlockTree::from_genesis(Network::Regtest);
         let genesis = genesis_block(Network::Regtest).header;
         let mut parent = genesis;
@@ -1062,14 +1064,13 @@ mod tests {
             parent = child;
         }
         let locators = tree.locators();
-        assert_eq!(locators.len(), LOCATOR_INDEX.len() + 1);
-        assert_eq!(locators[0], tree.tip_hash());
-        for (locator, depth) in locators[1..].iter().zip(LOCATOR_INDEX) {
+        assert_eq!(locators.len(), LOCATOR_INDEX.len());
+        for (locator, depth) in locators.iter().zip(LOCATOR_INDEX) {
             assert_eq!(Some(*locator), tree.block_hash_at_height(1100 - depth));
         }
         let mut short = BlockTree::from_genesis(Network::Regtest);
         let child = mine_child(genesis, 600, genesis.bits);
         short.accept_header(child);
-        assert_eq!(short.locators().first(), Some(&child.block_hash()));
+        assert_eq!(short.locators(), [genesis.block_hash()]);
     }
 }

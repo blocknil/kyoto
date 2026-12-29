@@ -20,6 +20,7 @@ use bitcoin::{
     hashes::Hash,
     p2p::{
         message::{NetworkMessage, RawNetworkMessage},
+        message_blockdata::Inventory,
         message_filter::{CFHeaders, CFilter, GetCFHeaders, GetCFilters},
         message_network::VersionMessage,
         Address, Magic,
@@ -131,6 +132,8 @@ pub struct Behavior {
     /// that doesn't start at the first block.
     pub unasked_filter: Option<u32>,
     pub version_delay: Duration,
+    /// Answers requests for block headers, but with nothing.
+    pub no_headers: bool,
     /// Before each filter.
     pub filter_delay: Duration,
     pub filter_headers_delay: Duration,
@@ -139,8 +142,16 @@ pub struct Behavior {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seen {
     Connection,
-    FilterHeadersWanted { start: u32, stop: Option<u32> },
-    FiltersWanted { start: u32, stop: Option<u32> },
+    FilterHeadersWanted {
+        start: u32,
+        stop: Option<u32>,
+    },
+    /// It was asked about a block that it hasn't sent a header or an `inv` of.
+    AskedTooEarly,
+    FiltersWanted {
+        start: u32,
+        stop: Option<u32>,
+    },
     FilterSent(u32),
 }
 
@@ -151,6 +162,8 @@ pub struct FakeNode {
     seen: Arc<Mutex<Vec<Seen>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
     stopped: Arc<AtomicBool>,
+    /// The highest block it has shown.
+    shown: Arc<Mutex<u32>>,
 }
 
 impl FakeNode {
@@ -162,6 +175,7 @@ impl FakeNode {
             seen: Arc::default(),
             connections: Arc::default(),
             stopped: Arc::default(),
+            shown: Arc::default(),
         };
         let this = node.clone();
         thread::spawn(move || {
@@ -217,6 +231,7 @@ impl FakeNode {
         self.take_on(chain);
         let known = before.iter().zip(&chain.headers);
         let known = known.take_while(|(before, now)| before == now).count();
+        self.shows(chain, chain.headers.last());
         for connection in self.connections.lock().unwrap().iter() {
             send(
                 connection,
@@ -247,6 +262,28 @@ impl FakeNode {
         let _ = TcpStream::connect(self.address);
     }
 
+    /// Takes on this chain and tells of its last block without the header.
+    pub fn announce_by_inv(&self, chain: &FakeChain) {
+        self.take_on(chain);
+        let last = chain.headers.last().unwrap();
+        self.shows(chain, Some(last));
+        for connection in self.connections.lock().unwrap().iter() {
+            let block = Inventory::Block(last.block_hash());
+            send(connection, NetworkMessage::Inv(vec![block]));
+        }
+    }
+
+    pub fn asked_too_early(&self) -> bool {
+        self.seen().contains(&Seen::AskedTooEarly)
+    }
+
+    fn shows(&self, chain: &FakeChain, last: Option<&Header>) {
+        if let Some(height) = last.and_then(|last| chain.height_of(last.block_hash())) {
+            let mut shown = self.shown.lock().unwrap();
+            *shown = height.max(*shown);
+        }
+    }
+
     fn saw(&self, seen: Seen) {
         self.seen.lock().unwrap().push(seen);
     }
@@ -272,7 +309,11 @@ impl FakeNode {
                     let mut locators = request.locator_hashes.iter();
                     let known = locators.find_map(|hash| chain.height_of(*hash));
                     let next = chain.headers.iter().skip(known.unwrap_or(0) as usize + 1);
-                    let headers = next.take(2_000).copied().collect();
+                    let mut headers: Vec<_> = next.take(2_000).copied().collect();
+                    if behavior.no_headers {
+                        headers.clear();
+                    }
+                    self.shows(&chain, headers.last());
                     send(&stream, NetworkMessage::Headers(headers));
                     true
                 }
@@ -302,6 +343,9 @@ impl FakeNode {
         let start = request.start_height;
         let stop = chain.height_of(request.stop_hash);
         self.saw(Seen::FilterHeadersWanted { start, stop });
+        if stop.is_none_or(|stop| stop > *self.shown.lock().unwrap()) {
+            self.saw(Seen::AskedTooEarly);
+        }
         let Some(stop) = stop else { return false };
         thread::sleep(behavior.filter_headers_delay);
         let previous = start
