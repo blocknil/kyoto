@@ -645,7 +645,7 @@ impl Node {
         match self.chain.sync_filter(filter) {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
-                if was_last_in_batch && !self.chain.is_filters_synced() {
+                if was_last_in_batch && self.chain.is_agreed_filter_missing() {
                     return self.next_filter_request();
                 }
                 None

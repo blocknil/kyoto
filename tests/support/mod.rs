@@ -120,6 +120,8 @@ pub struct Behavior {
     /// Hangs up once it has sent its filter headers.
     pub hang_up_after_filter_headers: bool,
     pub version_delay: Duration,
+    /// Before each filter.
+    pub filter_delay: Duration,
     pub filter_headers_delay: Duration,
 }
 
@@ -188,9 +190,14 @@ impl FakeNode {
             .any(|seen| matches!(seen, Seen::FilterHeadersWanted { .. }))
     }
 
+    /// Takes on this chain without a word.
+    pub fn take_on(&self, chain: &FakeChain) {
+        *self.chain.lock().unwrap() = chain.clone();
+    }
+
     /// Takes on this chain and announces its last block.
     pub fn announce(&self, chain: &FakeChain) {
-        *self.chain.lock().unwrap() = chain.clone();
+        self.take_on(chain);
         for connection in self.connections.lock().unwrap().iter() {
             send(
                 connection,
@@ -305,6 +312,7 @@ impl FakeNode {
             if fails && behavior.wrong_filter == Some(height) {
                 filter[0] ^= 1;
             }
+            thread::sleep(behavior.filter_delay);
             self.saw(Seen::FilterSent(height));
             send(
                 stream,

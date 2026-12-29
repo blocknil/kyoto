@@ -9,7 +9,7 @@ use bitcoin::{
 
 use super::{
     error::{CFHeaderSyncError, CFilterSyncError, HeaderSyncError},
-    graph::{AcceptHeaderChanges, BlockTree, HeaderRejection},
+    graph::{AcceptHeaderChanges, BlockNode, BlockTree, HeaderRejection},
     CFHeaderBatch, CFHeaderChanges, ChainState, Filter, FilterCheck, FilterHeaderRequest,
     FilterRequest, FilterRequestState, HeaderSyncEffect, HeaderValidationExt, PeerId,
 };
@@ -296,9 +296,7 @@ impl Chain {
     // We need to make this public for new peers that connect to us throughout syncing the filter headers
     pub(crate) fn next_cf_header_message(&mut self) -> GetCFHeaders {
         let tip = self.header_chain.height();
-        let last_synced_block_node = self.header_chain.highest_block_node_where(|node| {
-            node.filter_commitment.is_some() || node.cf_header_assumed
-        });
+        let last_synced_block_node = self.last_agreed();
         let start_height = match last_synced_block_node {
             Some(node) => (node.height + 1).min(tip),
             None => self.header_chain.lowest_stored_block_height(),
@@ -403,7 +401,20 @@ impl Chain {
         Ok(FilterCheck { was_last_in_batch })
     }
 
-    // Next filter message, if there is one
+    // The last block whose compact filter header is agreed on
+    fn last_agreed(&self) -> Option<&BlockNode> {
+        self.header_chain.highest_block_node_where(|node| {
+            node.filter_commitment.is_some() || node.cf_header_assumed
+        })
+    }
+
+    // Is there a filter to download among the blocks that are agreed on
+    pub(crate) fn is_agreed_filter_missing(&self) -> bool {
+        self.last_agreed().is_some_and(|node| !node.filter_checked)
+    }
+
+    // Next filter message, if there is one. Newer blocks that are not agreed on yet have to wait: the peer
+    // may not have them, and their filters can't be checked.
     pub(crate) fn next_filter_message(&mut self) -> GetCFilters {
         let tip = self.header_chain.height();
         let last_synced_block_node = self
@@ -422,7 +433,7 @@ impl Chain {
             }
             _ => last_unchecked_filter + FILTER_BATCH_SIZE,
         }
-        .min(self.header_chain.height());
+        .min(self.last_agreed().map_or(tip, |node| node.height));
         let stop_hash = self
             .header_chain
             .block_hash_at_height(stop_height)

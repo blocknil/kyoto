@@ -461,9 +461,45 @@ async fn known_filter_headers_with_new_blocks_above() {
         };
         let result = synced(&mut client, chain.headers[tip as usize].block_hash()).await;
         assert_eq!(result.filters, (first..=tip).collect::<Vec<_>>());
-        assert!(!result
-            .warnings
-            .iter()
-            .any(|warning| matches!(warning, Warning::PeerMisbehaved(_))));
+        assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
     }
+}
+
+// All of them have the new block, but only one says so while the first batch is under way.
+#[tokio::test]
+async fn a_block_that_is_not_agreed_on_has_to_wait() {
+    let mut chain = FakeChain::new(1_200);
+    let behavior = Behavior {
+        filter_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, behavior.clone()));
+    let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+    let sent = || {
+        nodes
+            .iter()
+            .map(|node| node.filters_sent().len())
+            .sum::<usize>()
+    };
+    while sent() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    chain.mine(1, 0);
+    nodes[0].announce(&chain);
+    nodes[1].take_on(&chain);
+    nodes[2].take_on(&chain);
+    // The second batch comes nonetheless
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(sent(), 1_201);
+    nodes[1].announce(&chain);
+    nodes[2].announce(&chain);
+    let result = synced(&mut client, chain.headers[1_201].block_hash()).await;
+    assert_eq!(result.filters, everything(1_201));
+    assert_eq!(sent(), 1_202);
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+}
+
+fn misbehaved(warnings: &[Warning]) -> Vec<&Warning> {
+    let misbehaved = |warning: &&Warning| matches!(warning, Warning::PeerMisbehaved(_));
+    warnings.iter().filter(misbehaved).collect()
 }
