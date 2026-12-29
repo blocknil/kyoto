@@ -413,7 +413,7 @@ impl Node {
                     self.state = NodeState::FiltersSynced;
                     self.headers_only_sync = false;
                     let tip = self.chain.header_chain.height();
-                    self.chain.header_chain.assume_checked_to(tip);
+                    self.chain.assume_checked_to(tip);
                     self.emit_sync_complete();
                 } else if self.chain.is_cf_headers_synced() {
                     self.state = NodeState::FilterHeadersSynced;

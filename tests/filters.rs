@@ -368,3 +368,34 @@ async fn a_rescan_compares_known_filter_headers() {
         assert_eq!(mismatches(&result.warnings), [250]);
     }
 }
+
+// Known filter headers are compared before the first filter, also if that is the one of a new block.
+#[tokio::test]
+async fn a_new_block_compares_known_filter_headers() {
+    let before = FakeChain::new(300);
+    let mut lie = before.clone();
+    lie.filters[250].push(1);
+    let nodes = [&before, &lie, &before, &before].map(|c| FakeNode::start(c, Behavior::default()));
+    let (node, mut client) = builder(&nodes.each_ref(), 1)
+        .chain_state(ChainState::Snapshot(before.snapshot(300)))
+        .known_filter_headers(0, before.filter_headers())
+        .headers_only_sync()
+        .build();
+    tokio::spawn(node.run());
+    synced(&mut client, before.headers[300].block_hash()).await;
+    while client.requester.peer_info().await.unwrap().len() < 3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (mut chain, mut lie) = (before.clone(), lie);
+    chain.mine(1, 0);
+    lie.headers.push(chain.headers[301]);
+    lie.filters.push(chain.filters[301].clone());
+    nodes[1].announce(&lie);
+    for node in [&nodes[0], &nodes[2], &nodes[3]] {
+        node.announce(&chain);
+    }
+    let result = synced(&mut client, chain.headers[301].block_hash()).await;
+    assert_eq!(result.filters, [301]);
+    assert_eq!(mismatches(&result.warnings), [250]);
+}
