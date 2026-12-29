@@ -22,7 +22,7 @@ use std::{
 
 use bip157::{
     chain::{ChainState, IndexedHeader},
-    Builder, Client, Event, Info, Network, ServiceFlags, Snapshot, TrustedPeer,
+    Builder, Client, Event, Info, Network, Requester, ServiceFlags, Snapshot, TrustedPeer,
 };
 use bip324::{
     io::{Payload, Protocol, ProtocolReader, ProtocolWriter},
@@ -316,6 +316,10 @@ impl Kind {
 
 #[derive(Debug, Default)]
 struct Counts {
+    line: Line,
+    /// When the line is free again, for the next bytes or after it dropped out.
+    free_at: Mutex<Option<Instant>>,
+    open: Mutex<Vec<TcpStream>>,
     /// On the sockets to all nodes: received, sent.
     socket: [AtomicU64; 2],
     kinds: Mutex<BTreeMap<Kind, [u64; 2]>>,
@@ -333,11 +337,61 @@ struct Connection {
     height: Option<i32>,
     /// Block headers that go on from none the client can know: the first one's height isn't known either.
     stray_headers: usize,
+    /// Bytes of filters, and when the first one came.
+    filters: (u64, Option<Instant>),
     last_heard: Instant,
     ended: Option<Instant>,
 }
 
+/// The connection of the client's side, which all nodes share.
+#[derive(Debug, Clone, Copy, Default)]
+struct Line {
+    /// Bytes per second, or as fast as it goes.
+    speed: Option<u64>,
+    /// So often, in seconds, all connections are lost, and nothing gets through for a moment.
+    drops_out_every: Option<u64>,
+}
+
+const DROPPED_OUT_FOR: Duration = Duration::from_secs(5);
+/// 1 Mbit/s.
+const SLOW: Line = Line {
+    speed: Some(125_000),
+    drops_out_every: None,
+};
+/// 0.5 Mbit/s, and lost once a minute.
+const WEAK: Line = Line {
+    speed: Some(62_500),
+    drops_out_every: Some(60),
+};
+
 impl Counts {
+    /// Takes the time that `bytes` need on the line.
+    fn wait(&self, bytes: usize) {
+        let until = {
+            let mut free_at = self.free_at.lock().unwrap();
+            let start = free_at.map_or(Instant::now(), |free_at| free_at.max(Instant::now()));
+            let speed = self.line.speed.unwrap_or(u64::MAX);
+            let until = start + Duration::from_secs_f64(bytes as f64 / speed as f64);
+            *free_at = Some(until);
+            until
+        };
+        thread::sleep(until.saturating_duration_since(Instant::now()));
+    }
+
+    fn drop_out(self: &Arc<Self>, every: u64) {
+        let counts = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(every));
+            let Some(counts) = counts.upgrade() else {
+                return;
+            };
+            *counts.free_at.lock().unwrap() = Some(Instant::now() + DROPPED_OUT_FOR);
+            for stream in counts.open.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+    }
+
     fn note(&self, connection: usize, change: impl FnOnce(&mut Connection)) {
         change(&mut self.connections.lock().unwrap()[connection]);
     }
@@ -352,6 +406,7 @@ struct Counted {
 impl Read for Counted {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.stream.read(buffer)?;
+        self.counts.wait(read);
         self.counts.socket[0].fetch_add(read as u64, Relaxed);
         Ok(read)
     }
@@ -395,6 +450,7 @@ fn between(client: &TcpStream, node: SocketAddr, counts: &Arc<Counts>) -> Option
             encrypted: None,
             height: None,
             stray_headers: 0,
+            filters: (0, None),
             last_heard: now,
             ended: None,
         });
@@ -411,7 +467,10 @@ fn carry(
     counts: &Arc<Counts>,
     connection: usize,
 ) -> Option<()> {
+    counts.wait(0);
     let stream = TcpStream::connect_timeout(&node, Duration::from_secs(5)).ok()?;
+    let both = [client, &stream].map(|stream| stream.try_clone().unwrap());
+    counts.open.lock().unwrap().extend(both);
     let counted = || Counted {
         stream: stream.try_clone().unwrap(),
         counts: counts.clone(),
@@ -464,6 +523,10 @@ fn pass_on<R: Read, W: Write>(
                     Ok(NetworkMessage::Headers(headers)) if starts_too_low(headers) => {
                         c.stray_headers = headers.len()
                     }
+                    Ok(NetworkMessage::CFilter(filter)) => {
+                        c.filters.0 += filter.filter.len() as u64;
+                        c.filters.1 = c.filters.1.or(Some(c.last_heard));
+                    }
                     _ => (),
                 }
             });
@@ -480,6 +543,12 @@ fn pass_on<R: Read, W: Write>(
 fn starts_too_low(headers: &[Header]) -> bool {
     let start: Header = deserialize_hex(START.1).unwrap();
     headers.first().is_some_and(|first| first.time < start.time)
+}
+
+fn speed(connection: &Connection) -> f32 {
+    let (bytes, first) = connection.filters;
+    let took = first.map(|first| connection.last_heard.duration_since(first).as_secs_f32());
+    took.map_or(0.0, |took| bytes as f32 / 1_000.0 / took.max(0.001))
 }
 
 /// Seconds in which at least one connection was open that ended before the client was done.
@@ -511,8 +580,20 @@ struct Cost {
 }
 
 /// Catches up from the block `behind` blocks before the last one of `agreed`, and checks each filter.
-async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usize) -> Cost {
-    let counts = Arc::new(Counts::default());
+async fn catch_up(
+    what: &str,
+    nodes: &[SocketAddr],
+    agreed: &Agreed,
+    behind: usize,
+    line: Line,
+) -> Cost {
+    let counts = Arc::new(Counts {
+        line,
+        ..Default::default()
+    });
+    if let Some(every) = line.drops_out_every {
+        counts.drop_out(every);
+    }
     let peers = nodes.iter().map(|node| {
         let mut peer = TrustedPeer::from_socket_addr(proxy(*node, &counts));
         peer.set_services(wanted());
@@ -533,7 +614,9 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
             known.map(|(_, header)| *header),
         )
         .fetch_witness_data()
+        .headers_only_sync()
         .build();
+    let before_first = START.0 + blocks as u32 - 1;
     let started = Instant::now();
     tokio::spawn(node.run());
     let Client {
@@ -547,7 +630,10 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
     let mut warnings = Vec::new();
     let tip = loop {
         let event = tokio::select! {
-            event = event_rx.recv() => event.expect("no more nodes to go to"),
+            event = event_rx.recv() => match event {
+                Some(event) => event,
+                None => break Err("no more nodes to go to"),
+            },
             Some(warning) = warn_rx.recv() => {
                 warnings.push(warning.to_string());
                 continue;
@@ -558,25 +644,36 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
                 }
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_secs(120)) => panic!("nothing came for a while: {warnings:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(120)) => break Err("nothing came for a while"),
         };
         match event {
             Event::IndexedFilter(filter) => {
                 let (height, block) = (filter.height(), filter.block_hash());
                 if filter.contains_any(&scripts()) {
-                    requester.get_block(block).await.unwrap();
-                    matches += 1;
+                    match requester.get_block(block).await {
+                        Ok(_) => matches += 1,
+                        Err(_) => break Err("a block didn't come"),
+                    }
                 }
                 read.push((height, block, FilterHash::hash(&filter.into_contents())));
             }
-            Event::FiltersSynced(update) => break update.tip(),
+            // It comes after the block headers for the first time
+            Event::FiltersSynced(update) => {
+                let last = before_first + read.len() as u32;
+                if agreed_after.is_some() && last >= update.tip().height() {
+                    break Ok(update.tip());
+                }
+                if !all_ready(&requester).await || requester.rescan_from(last).is_err() {
+                    break Err("no more nodes to go to");
+                }
+            }
             Event::ChainUpdate(_) => (),
         }
     };
     let took = started.elapsed();
     let connections = counts.connections.lock().unwrap().clone();
     let finished = Instant::now();
-    requester.shutdown().unwrap();
+    let _ = requester.shutdown();
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let kinds = counts.kinds.lock().unwrap().clone();
@@ -611,7 +708,9 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
     for c in &connections {
         let at = |time: Instant| time.saturating_duration_since(started).as_secs_f32();
         println!(
-            "RESULT   Node: dialed at {:.1}, encrypted at {:.1?}, last heard {:.1}, ended {:.1?} of {:.1}, height {:?}, {} stray headers",
+            "RESULT   Node: {:.0} kB of filters per second ({} bytes), dialed at {:.1}, encrypted at {:.1?}, last heard {:.1}, ended {:.1?} of {:.1}, height {:?}, {} stray headers",
+            speed(c),
+            c.filters.0,
             at(c.started),
             c.encrypted.map(at),
             at(c.last_heard),
@@ -622,6 +721,11 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
         );
     }
 
+    println!(
+        "RESULT   {} different filters",
+        on_wire.iter().collect::<HashSet<_>>().len()
+    );
+    let tip = tip.unwrap_or_else(|why| panic!("not finished: {why}"));
     // Each filter once and in order, from the first one missing to the last block
     let first = START.0 + blocks as u32;
     let heights: Vec<u32> = read.iter().map(|(height, ..)| *height).collect();
@@ -635,15 +739,29 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
     Cost { received, sent }
 }
 
+/// Waits until it has all peers, each of them said that it has filters, and sent its block headers. No peer may
+/// be asked for filters before that. Returns false if the client ends.
+async fn all_ready(requester: &Requester) -> bool {
+    while let Ok(peers) = requester.peer_info().await {
+        let ready = |(_, services): &(_, ServiceFlags)| services.has(ServiceFlags::COMPACT_FILTERS);
+        if peers.len() >= REQUIRED && peers.iter().all(ready) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
 /// Catches up over so many blocks, and is opened again at once.
-async fn measure(what: &str, blocks: usize) -> [Cost; 2] {
+async fn measure(what: &str, blocks: usize, line: Line) -> [Cost; 2] {
     let nodes = nodes().await;
     let agreed = Agreed::from(&nodes, blocks + KNOWN);
     // Others than those that were just asked
     let nodes: Vec<_> = nodes.into_iter().rev().collect();
     [
-        catch_up(what, &nodes, &agreed, blocks).await,
-        catch_up("opened again", &nodes, &agreed, 0).await,
+        catch_up(what, &nodes, &agreed, blocks, line).await,
+        catch_up("opened again", &nodes, &agreed, 0, line).await,
     ]
 }
 
@@ -655,22 +773,92 @@ fn limit(cost: &Cost, bytes: u64) {
 #[tokio::test]
 #[ignore = "talks to public nodes"]
 async fn a_day() {
-    let [day, again] = measure("a day", DAY).await;
+    let [day, again] = measure("a day", DAY, Line::default()).await;
     limit(&day, 3_500_000);
     limit(&again, 200_000);
 }
 
 #[tokio::test]
 #[ignore = "talks to public nodes"]
+async fn two_days() {
+    let [_, again] = measure("two days", 2 * DAY, Line::default()).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn four_days() {
+    let [_, again] = measure("four days", 4 * DAY, Line::default()).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
 async fn a_week() {
-    let [_, again] = measure("a week", 7 * DAY).await;
+    let [_, again] = measure("a week", 7 * DAY, Line::default()).await;
     limit(&again, 200_000);
 }
 
 #[tokio::test]
 #[ignore = "talks to public nodes"]
 async fn a_month() {
-    let [_, again] = measure("a month", 30 * DAY).await;
+    let [_, again] = measure("a month", 30 * DAY, Line::default()).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_two_days() {
+    let [_, again] = measure("slow two days", 2 * DAY, SLOW).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_four_days() {
+    let [_, again] = measure("slow four days", 4 * DAY, SLOW).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_a_week() {
+    let [_, again] = measure("slow a week", 7 * DAY, SLOW).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_a_month() {
+    let [_, again] = measure("slow a month", 30 * DAY, SLOW).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_two_days() {
+    let [_, again] = measure("weak two days", 2 * DAY, WEAK).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_four_days() {
+    let [_, again] = measure("weak four days", 4 * DAY, WEAK).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_a_week() {
+    let [_, again] = measure("weak a week", 7 * DAY, WEAK).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_a_month() {
+    let [_, again] = measure("weak a month", 30 * DAY, WEAK).await;
     limit(&again, 200_000);
 }
 
