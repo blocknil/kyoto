@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::{
-    io::{BufReader, Write},
+    io::{BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -379,4 +379,58 @@ pub async fn synced(client: &mut bip157::Client, tip: BlockHash) -> Synced {
         panic!("not synced after a minute: {synced:?}");
     }
     synced
+}
+
+/// Stands between the client and a node, and keeps every byte that goes either way.
+#[derive(Debug)]
+pub struct Recorder {
+    pub address: SocketAddr,
+    connections: Arc<Mutex<usize>>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Recorder {
+    pub fn start(node: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let recorder = Self {
+            address: listener.local_addr().unwrap(),
+            connections: Arc::default(),
+            bytes: Arc::default(),
+        };
+        let connections = recorder.connections.clone();
+        let bytes = recorder.bytes.clone();
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                *connections.lock().unwrap() += 1;
+                let client = client.unwrap();
+                let node = TcpStream::connect(node).unwrap();
+                pass_on(&client, &node, &bytes);
+                pass_on(&node, &client, &bytes);
+            }
+        });
+        recorder
+    }
+
+    pub fn connections(&self) -> usize {
+        *self.connections.lock().unwrap()
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.bytes.lock().unwrap().clone()
+    }
+}
+
+fn pass_on(from: &TcpStream, to: &TcpStream, bytes: &Arc<Mutex<Vec<u8>>>) {
+    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+    let bytes = bytes.clone();
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = from.read(&mut buffer) {
+            bytes.lock().unwrap().extend_from_slice(&buffer[..read]);
+            if to.write_all(&buffer[..read]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    });
 }
