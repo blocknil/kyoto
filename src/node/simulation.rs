@@ -1325,3 +1325,67 @@ async fn lagging_peers_are_asked_every_ten_seconds() {
     }
     assert_eq!(seconds, [vec![], vec![0, 10, 20]]);
 }
+
+// The filters still wait to be read when the peer is gone, and the client has looked back in between.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_has_hung_up_is_not_accused() {
+    let Simulation {
+        mut node,
+        mut client,
+        mut last_block,
+        ..
+    } = Simulation::new(0);
+    let world = World::new(20);
+    let blocks = world.range(0, world.best());
+    let services = ServiceFlags::COMPACT_FILTERS;
+    let mut peers = Vec::new();
+    for _ in 0..PEERS {
+        let (id, asked, hang_up) = node.peer_map.connect_simulated(services);
+        node.peer_map.set_services(id, services);
+        let headers = blocks[1..].iter().map(|hash| world.header(*hash));
+        node.handle_headers(id, headers.collect()).await;
+        peers.push((id, asked, Some(hang_up)));
+    }
+    let answer = CFHeaders {
+        filter_type: 0,
+        stop_hash: world.best(),
+        previous_filter_header: FilterHeader::all_zeros(),
+        filter_hashes: blocks
+            .iter()
+            .map(|hash| FilterHash::hash(&world.blocks[hash].filter))
+            .collect(),
+    };
+    let mut sender = None;
+    for _ in 0..10 {
+        node.advance_state(&mut last_block);
+        node.ask_peers();
+        for (n, (id, asked, _)) in peers.iter_mut().enumerate() {
+            while let Ok(request) = asked.try_recv() {
+                match request {
+                    MainThreadMessage::GetHeaders(_) => {
+                        node.handle_headers(*id, Vec::new()).await;
+                    }
+                    MainThreadMessage::GetFilterHeaders(_) => {
+                        node.handle_cf_headers(*id, answer.clone()).await;
+                    }
+                    MainThreadMessage::GetFilters(_) => sender = Some(n),
+                    _ => (),
+                }
+            }
+        }
+    }
+    let (id, _, hang_up) = &mut peers[sender.expect("nobody is asked for filters")];
+    hang_up.take().unwrap().send(()).unwrap();
+    tokio::task::yield_now().await;
+    node.peer_map.clean();
+    node.rescan(Some(3));
+    let filter = CFilter {
+        filter_type: 0,
+        block_hash: blocks[10],
+        filter: world.blocks[&blocks[10]].filter.clone(),
+    };
+    assert!(node.handle_filter(*id, filter).await.is_none());
+    while let Ok(warning) = client.warn_rx.try_recv() {
+        assert!(!matches!(warning, Warning::PeerMisbehaved(_)), "{warning}");
+    }
+}
