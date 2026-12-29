@@ -940,26 +940,28 @@ async fn a_peer_on_another_branch_is_not_replaced() {
     }
 }
 
+async fn nothing_newer(chain: FakeChain, snapshot: Snapshot) {
+    let nodes = [(); 4].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let (node, mut client) = builder(&nodes.each_ref(), 1)
+        .chain_state(ChainState::Snapshot(snapshot))
+        .build();
+    tokio::spawn(node.run());
+    let tip = chain.headers.last().unwrap().block_hash();
+    assert_eq!(synced(&mut client, tip).await.filters, [chain.height()]);
+    // Longer than a lagging peer would have
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    assert_eq!(nodes[3].seen(), []);
+}
+
 // There is nothing to ask from below the first block, and nobody can show the genesis block.
 #[tokio::test]
 async fn nothing_newer_than_the_first_block() {
     let chain = FakeChain::new(50);
-    let last = chain.snapshot(50).headers()[50..].to_vec();
-    let last = Snapshot::new(last).unwrap();
-    for (chain, snapshot) in [
-        (chain.up_to(0), chain.snapshot(0)),
-        (chain.clone(), last.clone()),
-    ] {
-        let nodes = [(); 4].map(|_| FakeNode::start(&chain, Behavior::default()));
-        let (node, mut client) = builder(&nodes.each_ref(), 1)
-            .chain_state(ChainState::Snapshot(snapshot))
-            .build();
-        tokio::spawn(node.run());
-        let tip = chain.headers.last().unwrap().block_hash();
-        assert_eq!(synced(&mut client, tip).await.filters, [chain.height()]);
-        tokio::time::sleep(Duration::from_secs(12)).await;
-        assert_eq!(nodes[3].seen(), []);
-    }
+    let last = Snapshot::new(chain.snapshot(50).headers()[50..].to_vec()).unwrap();
+    tokio::join!(
+        nothing_newer(chain.up_to(0), chain.snapshot(0)),
+        nothing_newer(chain, last)
+    );
 }
 
 #[tokio::test]
@@ -999,4 +1001,84 @@ async fn a_new_block_during_the_first_sync() {
     assert_eq!(result.filters, everything(6_105));
     assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
     assert!(!nodes.iter().any(FakeNode::asked_too_early));
+}
+
+// Its first answer already costs a peer the connection. What it has sent after that isn't looked at.
+#[tokio::test]
+async fn a_false_answer_counts_once() {
+    let chain = FakeChain::new(300);
+    let mut lie = chain.clone();
+    lie.filters[250].push(1);
+    for again in [2, 5, 999] {
+        for _ in 0..5 {
+            let repeats = Behavior {
+                filter_headers_again: again,
+                ..Default::default()
+            };
+            let liar = FakeNode::start(&lie, repeats);
+            let honest = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+            let nodes: Vec<_> = [&liar].into_iter().chain(&honest).collect();
+            let mut client = start_again(&nodes, 1, &chain, 300);
+            let result = synced(&mut client, chain.headers[300].block_hash()).await;
+            assert_eq!(
+                mismatches(&result.warnings),
+                [250],
+                "sent {again} times more"
+            );
+        }
+    }
+}
+
+// The third peer takes its time, and no other one can answer in its place.
+#[tokio::test]
+async fn an_agreeing_answer_counts_once() {
+    let chain = FakeChain::new(300);
+    for again in [2, 5, 999] {
+        let repeats = Behavior {
+            filter_headers_again: again,
+            ..Default::default()
+        };
+        let late = Behavior {
+            filter_headers_delay: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let nodes = [repeats, Behavior::default(), late].map(|b| FakeNode::start(&chain, b));
+        let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(sent(&nodes), [], "sent {again} times more");
+        let result = synced(&mut client, chain.headers[300].block_hash()).await;
+        assert_eq!(result.filters, everything(300));
+        assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+    }
+}
+
+// Two peers with the same lie, and an honest one: all are dropped. Whatever the two have sent more often must
+// not count towards the agreement of those that follow.
+#[tokio::test]
+async fn answers_of_dropped_peers_dont_count() {
+    let chain = FakeChain::new(300);
+    let mut lie = chain.clone();
+    lie.filters[250].push(1);
+    let repeats = Behavior {
+        filter_headers_again: 20,
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        let liars = [(); 3].map(|_| FakeNode::start(&lie, repeats.clone()));
+        let honest = [(); 7].map(|_| FakeNode::start(&chain, Behavior::default()));
+        let [a, b, c] = &liars;
+        let nodes: Vec<_> = [a, b, &honest[0], c]
+            .into_iter()
+            .chain(&honest[1..])
+            .collect();
+        let mut client = start(builder(&nodes, 7), &chain);
+        let mut contents = Vec::new();
+        while contents.len() <= 300 {
+            let event = tokio::time::timeout(Duration::from_secs(60), client.event_rx.recv());
+            if let Event::IndexedFilter(filter) = event.await.unwrap().expect("the node ended") {
+                contents.push(filter.into_contents());
+            }
+        }
+        assert!(contents == chain.filters, "a false filter was taken");
+    }
 }

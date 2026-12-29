@@ -164,6 +164,8 @@ impl Node {
             select! {
                 peer = self.peer_thread_rx.recv() => {
                     match peer {
+                        // Nothing from it counts anymore
+                        Some(peer_thread) if self.peer_map.is_dropped(peer_thread.nonce) => continue,
                         Some(peer_thread) => {
                             match peer_thread.message {
                                 PeerMessage::Version(version) => {

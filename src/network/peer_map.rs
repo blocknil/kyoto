@@ -116,6 +116,8 @@ pub(crate) struct PeerMap {
     block_type: BlockType,
     peer_thread_tx: Sender<PeerThreadMessage>,
     map: HashMap<PeerId, ManagedPeer>,
+    // Told to disconnect, but some of their messages may still be waiting
+    dropped: HashSet<PeerId>,
     gossip: GossipSubscriptionStatus,
     db: Arc<Mutex<AddressBook>>,
     connector: ConnectionType,
@@ -144,6 +146,7 @@ impl PeerMap {
             block_type,
             peer_thread_tx,
             map: HashMap::new(),
+            dropped: HashSet::new(),
             gossip: GossipSubscriptionStatus::Unsubscribed,
             db: Arc::new(Mutex::new(AddressBook::new())),
             connector: connection_type,
@@ -364,7 +367,10 @@ impl PeerMap {
     }
 
     // Send a message to the specified peer
-    pub fn send_message(&self, nonce: PeerId, message: MainThreadMessage) {
+    pub fn send_message(&mut self, nonce: PeerId, message: MainThreadMessage) {
+        if matches!(message, MainThreadMessage::Disconnect) {
+            self.dropped.insert(nonce);
+        }
         if let Some(peer) = self.map.get(&nonce) {
             deliver(&peer.main_thread_tx, &peer.handle, message);
             return;
@@ -385,7 +391,10 @@ impl PeerMap {
     }
 
     // Broadcast to all connected peers, returning if at least one peer received the message.
-    pub fn broadcast(&self, message: MainThreadMessage) -> bool {
+    pub fn broadcast(&mut self, message: MainThreadMessage) -> bool {
+        if matches!(message, MainThreadMessage::Disconnect) {
+            self.dropped.extend(self.map.keys());
+        }
         let active = self.map.values().filter(|peer| !peer.handle.is_finished());
         let mut sends = Vec::new();
         for peer in active {
@@ -401,6 +410,10 @@ impl PeerMap {
             return deliver(&peer.main_thread_tx, &peer.handle, message);
         }
         false
+    }
+
+    pub fn is_dropped(&self, id: PeerId) -> bool {
+        self.dropped.contains(&id)
     }
 
     // Does this peer have a live connection

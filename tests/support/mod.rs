@@ -137,6 +137,8 @@ pub struct Behavior {
     /// Before each filter.
     pub filter_delay: Duration,
     pub filter_headers_delay: Duration,
+    /// Sends each answer with filter headers so many times more.
+    pub filter_headers_again: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,15 +353,15 @@ impl FakeNode {
         let previous = start
             .checked_sub(1)
             .map(|before| chain.filter_headers()[before as usize]);
-        send(
-            stream,
-            NetworkMessage::CFHeaders(CFHeaders {
-                filter_type: 0,
-                stop_hash: request.stop_hash,
-                previous_filter_header: previous.unwrap_or(FilterHeader::all_zeros()),
-                filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
-            }),
-        );
+        let answer = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: previous.unwrap_or(FilterHeader::all_zeros()),
+            filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
+        };
+        for _ in 0..=behavior.filter_headers_again {
+            send(stream, NetworkMessage::CFHeaders(answer.clone()));
+        }
         if let Some(height) = behavior.unasked_filter.filter(|_| start > 0) {
             send_filter(stream, chain, height);
         }
