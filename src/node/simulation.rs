@@ -1,0 +1,1327 @@
+//! The node against simulated peers, with events in a random order and with simulated time.
+//!
+//! After every step, if anything is missing, somebody must have been asked for it, or a clock must be running
+//! that ends in replacing a peer. All peers share one line of a set speed, and each answers in order.
+//!
+//! `SEEDS=5000 cargo test simulation -- --nocapture` tries more, `SEED=<seed>` repeats one and prints its events.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::atomic::Ordering,
+};
+
+use bitcoin::{
+    absolute::LockTime,
+    constants::genesis_block,
+    hashes::Hash,
+    key::rand::{rngs::StdRng, Rng, SeedableRng},
+    p2p::{address::Address, message_filter::CFHeaders},
+    transaction::Version,
+    FilterHash, FilterHeader, Transaction,
+};
+use tokio::{sync::oneshot, time::Instant};
+
+use super::*;
+use crate::{
+    chain::BlockHeaderChanges,
+    network::{peer_map::seed_random, PeerTimeoutConfig},
+};
+
+const PEERS: usize = 3;
+const ANSWER_TIME: Duration = Duration::from_secs(20);
+const BATCH_TIME: Duration = Duration::from_secs(5 * 60);
+/// A peer that lacks our newest block and is free is gone by then, if none was replaced before it
+const LAGGING_TIME: Duration = Duration::from_secs(40);
+const TICK: Duration = Duration::from_millis(250);
+
+struct FakeBlock {
+    block: Block,
+    parent: Option<BlockHash>,
+    height: u32,
+    filter: Vec<u8>,
+    filter_header: FilterHeader,
+}
+
+/// All blocks that were ever mined.
+#[derive(Default)]
+struct World {
+    blocks: HashMap<BlockHash, FakeBlock>,
+    best: Option<BlockHash>,
+    /// The first chain. No reorganization goes deeper than a few blocks below its end.
+    trunk: Vec<BlockHash>,
+}
+
+impl World {
+    fn new(height: u32) -> Self {
+        let genesis = genesis_block(Network::Regtest);
+        let mut world = Self::default();
+        world.best = Some(world.add(genesis, None, 0));
+        world.trunk = vec![world.best()];
+        for _ in 0..height {
+            world.best = Some(world.mine(world.best()));
+            world.trunk.push(world.best());
+        }
+        world
+    }
+
+    fn best(&self) -> BlockHash {
+        self.best.unwrap()
+    }
+
+    fn add(&mut self, block: Block, parent: Option<BlockHash>, height: u32) -> BlockHash {
+        let hash = block.block_hash();
+        let filter = hash.to_byte_array()[..8].to_vec();
+        let before = parent.map_or(FilterHeader::all_zeros(), |parent| {
+            self.blocks[&parent].filter_header
+        });
+        let block = FakeBlock {
+            filter_header: FilterHash::hash(&filter).filter_header(&before),
+            block,
+            parent,
+            height,
+            filter,
+        };
+        self.blocks.insert(hash, block);
+        hash
+    }
+
+    fn mine(&mut self, parent: BlockHash) -> BlockHash {
+        let before = self.blocks[&parent].block.header;
+        let transaction = Transaction {
+            version: Version::ONE,
+            lock_time: LockTime::from_consensus(self.blocks.len() as u32),
+            input: Vec::new(),
+            output: Vec::new(),
+        };
+        let mut header = Header {
+            prev_blockhash: parent,
+            merkle_root: transaction.compute_txid().to_raw_hash().into(),
+            time: before.time + 600,
+            nonce: 0,
+            ..before
+        };
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        let height = self.height(parent) + 1;
+        let block = Block {
+            header,
+            txdata: vec![transaction],
+        };
+        self.add(block, Some(parent), height)
+    }
+
+    fn height(&self, hash: BlockHash) -> u32 {
+        self.blocks[&hash].height
+    }
+
+    fn header(&self, hash: BlockHash) -> Header {
+        self.blocks[&hash].block.header
+    }
+
+    /// The block at this height of the chain that ends with `tip`.
+    fn at(&self, mut tip: BlockHash, height: u32) -> BlockHash {
+        if (height as usize) + 10 < self.trunk.len()
+            && self.height(tip) as usize + 10 > self.trunk.len()
+        {
+            return self.trunk[height as usize];
+        }
+        while self.height(tip) > height {
+            tip = self.blocks[&tip].parent.unwrap();
+        }
+        tip
+    }
+
+    /// The hashes from `first` to the block `last`.
+    fn range(&self, first: u32, last: BlockHash) -> Vec<BlockHash> {
+        let mut hash = last;
+        let mut range = Vec::new();
+        while self.height(hash) >= first {
+            range.push(hash);
+            match self.blocks[&hash].parent {
+                Some(parent) => hash = parent,
+                None => break,
+            }
+        }
+        range.reverse();
+        range
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Version,
+    Headers,
+    FilterHeaders(BlockHash),
+    Filters,
+    Block(BlockHash),
+    Ping,
+}
+
+struct Batch {
+    stop: BlockHash,
+    /// Asked before a reorganization, a look-back or the end of a peer: its filters may come twice
+    outdated: bool,
+}
+
+/// How long the peer may take, as the task of each connection measures it.
+struct Clocks {
+    answers: Vec<(Kind, Instant)>,
+    /// All batches that were asked for, the oldest first
+    batches: VecDeque<Batch>,
+    /// The latest one, whose time is measured: the last block, when it was asked, when a filter came
+    measured: Option<(BlockHash, Instant, Instant)>,
+    last_message: Instant,
+}
+
+impl Clocks {
+    fn asked(&mut self, kind: Kind) {
+        self.answers.retain(|(other, _)| *other != kind);
+        self.answers.push((kind, Instant::now()));
+    }
+
+    fn answered(&mut self, kind: Kind) {
+        self.answers.retain(|(other, _)| *other != kind);
+    }
+
+    /// The question that took too long
+    fn ran_out(&self) -> Option<&'static str> {
+        let late = self
+            .answers
+            .iter()
+            .find(|(_, at)| at.elapsed() > ANSWER_TIME);
+        if let Some((kind, _)) = late {
+            return Some(match kind {
+                Kind::Version => "the version",
+                Kind::Headers => "block headers",
+                Kind::FilterHeaders(_) => "filter headers",
+                Kind::Filters => "the first filter",
+                Kind::Block(_) => "a block",
+                Kind::Ping => "a pong",
+            });
+        }
+        let late = self.measured.is_some_and(|(_, asked, last_filter)| {
+            last_filter.elapsed() > ANSWER_TIME || asked.elapsed() > BATCH_TIME
+        });
+        late.then_some("a batch")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nature {
+    Honest,
+    /// Sends each filter just before its time runs out
+    Trickles,
+    LastFilterFirst,
+    /// Tells of blocks that don't exist
+    InventsBlocks,
+    RepeatsAnswers,
+    /// Sends one header at a time, just before its time runs out
+    OneHeader,
+    FalseFilterHeaders,
+    /// Sends one filter that differs from the agreed header
+    FalseFilter,
+    /// Answers everything, but never tells of a new block
+    KeepsQuiet,
+    /// Doesn't offer filters
+    NoFilters,
+}
+
+struct Sent {
+    ready: Instant,
+    bytes_left: f64,
+    /// Nothing for a pong
+    message: Option<PeerMessage>,
+}
+
+struct SimulatedPeer {
+    id: PeerId,
+    asked: Receiver<MainThreadMessage>,
+    hang_up: Option<oneshot::Sender<()>>,
+    clocks: Clocks,
+    nature: Nature,
+    /// Its newest block
+    tip: BlockHash,
+    /// A newer one that reaches it at this time
+    next_tip: Option<(Instant, BlockHash)>,
+    /// What it still sends, one after the other
+    line: VecDeque<Sent>,
+    /// The last blocks of its messages, once these have arrived
+    shown: Vec<BlockHash>,
+    /// The filter headers it has sent since they were last forgotten
+    voted: HashSet<(u32, BlockHash)>,
+    answer_delay: Duration,
+    announces: bool,
+    silent: bool,
+    /// Its last answer had 2,000 new headers
+    has_more: bool,
+    answered: bool,
+    /// For how long it has been free and without our newest block, and since when it is now
+    lagged: Duration,
+}
+
+impl SimulatedPeer {
+    fn send(&mut self, after: Duration, message: PeerMessage) {
+        if self.silent {
+            return;
+        }
+        let before = self.line.back().map_or(Instant::now(), |sent| sent.ready);
+        let trickles = self.nature == Nature::Trickles && matches!(message, PeerMessage::Filter(_));
+        let ready = if trickles { before } else { Instant::now() } + after;
+        self.line.push_back(Sent {
+            ready,
+            bytes_left: size(&message),
+            message: Some(message),
+        });
+    }
+
+    // After two minutes without a message
+    fn ping(&mut self) {
+        let waiting = self
+            .clocks
+            .answers
+            .iter()
+            .any(|(kind, _)| *kind == Kind::Ping);
+        if !waiting && self.clocks.last_message.elapsed() > Duration::from_secs(120) {
+            self.clocks.asked(Kind::Ping);
+            if !self.silent {
+                let (ready, bytes_left) = (Instant::now() + self.answer_delay, 32.0);
+                self.line.push_back(Sent {
+                    ready,
+                    bytes_left,
+                    message: None,
+                });
+            }
+        }
+    }
+
+    fn answer(&mut self, message: PeerMessage) {
+        let again = (self.nature == Nature::RepeatsAnswers).then(|| copy(&message));
+        self.send(self.answer_delay, message);
+        if let Some(message) = again.flatten() {
+            self.send(Duration::ZERO, message);
+        }
+    }
+}
+
+fn copy(message: &PeerMessage) -> Option<PeerMessage> {
+    match message {
+        PeerMessage::Headers(headers) => Some(PeerMessage::Headers(headers.clone())),
+        PeerMessage::FilterHeaders(answer) => Some(PeerMessage::FilterHeaders(answer.clone())),
+        _ => None,
+    }
+}
+
+/// As on mainnet, where a filter has about 18 kB and most blocks have 1.5 to 2 MB. The largest have 4 MB.
+fn size(message: &PeerMessage) -> f64 {
+    match message {
+        PeerMessage::Headers(headers) => 25.0 + 81.0 * headers.len() as f64,
+        PeerMessage::FilterHeaders(answer) => 90.0 + 32.0 * answer.filter_hashes.len() as f64,
+        PeerMessage::Filter(_) => 18_000.0,
+        PeerMessage::Block(block) => match block.header.nonce % 10 {
+            0 => 4_000_000.0,
+            nonce => 1_000_000.0 + 125_000.0 * f64::from(nonce),
+        },
+        _ => 100.0,
+    }
+}
+
+fn version_message(height: u32) -> VersionMessage {
+    let services = ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::COMPACT_FILTERS;
+    let nowhere = Address::new(&([0, 0, 0, 0], 0).into(), services);
+    VersionMessage {
+        version: WTXID_VERSION,
+        services,
+        timestamp: 0,
+        receiver: nowhere.clone(),
+        sender: nowhere,
+        nonce: 1,
+        user_agent: String::new(),
+        start_height: height as i32,
+        relay: false,
+    }
+}
+
+struct Simulation {
+    random: StdRng,
+    world: World,
+    node: Node,
+    client: Client,
+    last_block: LastBlockMonitor,
+    peers: Vec<SimulatedPeer>,
+    /// Bytes per second, for all peers together
+    speed: f64,
+    wanted_block: Option<(
+        BlockHash,
+        oneshot::Receiver<Result<IndexedBlock, FetchBlockError>>,
+    )>,
+    /// What the client has: the filter of which block, for each height
+    filters: BTreeMap<u32, BlockHash>,
+    /// Where the filters start
+    start: u32,
+    synced_to: Option<BlockHash>,
+    /// Until when the client takes no events
+    queue_full_until: Option<Instant>,
+    /// Filters sent since the last event after which one may come again
+    sent: HashSet<BlockHash>,
+    /// When anything that was missing arrived, and when the client heard anything
+    progress: Instant,
+    heard: Instant,
+    still_since: Option<Instant>,
+    calm: bool,
+    warnings: Vec<Warning>,
+    misbehaved: usize,
+    dropped: usize,
+    /// All filter headers were agreed on since the start or the last look back
+    all_agreed: bool,
+    /// The last block when they were, which tells whether they are forgotten
+    agreed_to: Option<BlockHash>,
+    /// Messages of peers that are gone, as these may still be waiting then
+    late: VecDeque<(PeerId, bool, PeerMessage)>,
+    newest: BlockHash,
+    /// Broken rules after which it goes on
+    broken: BTreeSet<String>,
+    log: Vec<String>,
+    started: Instant,
+}
+
+impl Simulation {
+    fn new(seed: u64) -> Self {
+        seed_random(seed);
+        let mut random = StdRng::seed_from_u64(seed);
+        let height = match random.gen_range(0..10) {
+            0 => random.gen_range(1_000..2_300),
+            1..=4 => random.gen_range(100..600),
+            _ => random.gen_range(5..60),
+        };
+        // 1, 3 and 20 Mbit/s
+        let speed = [125_000.0, 375_000.0, 2_500_000.0][random.gen_range(0..3)];
+        let (node, client) = Node::new(
+            Network::Regtest,
+            Config {
+                required_peers: PEERS as u8,
+                whitelist_only: true,
+                peer_timeout_config: PeerTimeoutConfig {
+                    response_timeout: ANSWER_TIME,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut last_block = LastBlockMonitor::new();
+        last_block.reset();
+        let now = Instant::now();
+        Self {
+            random,
+            world: World::new(height),
+            node,
+            client,
+            last_block,
+            peers: Vec::new(),
+            speed,
+            wanted_block: None,
+            filters: BTreeMap::new(),
+            start: 0,
+            synced_to: None,
+            queue_full_until: None,
+            sent: HashSet::new(),
+            progress: now,
+            heard: now,
+            still_since: None,
+            calm: false,
+            warnings: Vec::new(),
+            misbehaved: 0,
+            dropped: 0,
+            log: vec![format!(
+                "seed {seed}, {height} blocks, {speed} bytes per second"
+            )],
+            all_agreed: false,
+            agreed_to: None,
+            late: VecDeque::new(),
+            newest: genesis_block(Network::Regtest).block_hash(),
+            broken: BTreeSet::new(),
+            started: now,
+        }
+    }
+
+    fn note(&mut self, what: String) {
+        let at = self.started.elapsed().as_secs_f64();
+        self.log.push(format!("{at:9.3} {what}"));
+    }
+
+    fn breaks(&mut self, rule: String) {
+        if self.broken.insert(rule.clone()) {
+            self.note(format!("BROKEN: {rule}"));
+        }
+    }
+
+    // From here on filters may come again: those of open batches, and once more all others.
+    fn may_repeat(&mut self) {
+        self.sent.clear();
+        for peer in &mut self.peers {
+            peer.voted.clear();
+            peer.clocks
+                .batches
+                .iter_mut()
+                .for_each(|batch| batch.outdated = true);
+        }
+    }
+
+    // In place of `dispatch`
+    async fn dial(&mut self) {
+        tokio::task::yield_now().await;
+        self.node.peer_map.clean();
+        while self.node.peer_map.live() < self.node.next_required_peers() {
+            let (id, asked, hang_up) = self.node.peer_map.connect_simulated(ServiceFlags::NONE);
+            let behind = u32::from(!self.calm && self.random.gen_bool(0.15));
+            let tip = self.world.best();
+            let tip = self.world.at(tip, self.world.height(tip) - behind);
+            let nature = match self.random.gen_range(0..60) {
+                0 => Nature::Trickles,
+                1 => Nature::LastFilterFirst,
+                2 => Nature::InventsBlocks,
+                3 => Nature::RepeatsAnswers,
+                4 => Nature::OneHeader,
+                5 => Nature::FalseFilterHeaders,
+                6 => Nature::FalseFilter,
+                7 | 8 => Nature::KeepsQuiet,
+                9 => Nature::NoFilters,
+                _ => Nature::Honest,
+            };
+            let nature = if self.calm { Nature::Honest } else { nature };
+            let slow = !self.calm && self.random.gen_bool(0.3);
+            let answer_delay = Duration::from_millis(if slow {
+                self.random.gen_range(1_000..8_000)
+            } else {
+                self.random.gen_range(5..400)
+            });
+            let mut peer = SimulatedPeer {
+                id,
+                asked,
+                hang_up: Some(hang_up),
+                clocks: Clocks {
+                    answers: Vec::new(),
+                    batches: VecDeque::new(),
+                    measured: None,
+                    last_message: Instant::now(),
+                },
+                nature,
+                tip,
+                next_tip: None,
+                line: VecDeque::new(),
+                shown: Vec::new(),
+                voted: HashSet::new(),
+                answer_delay,
+                announces: self.calm || self.random.gen_bool(0.9),
+                silent: false,
+                has_more: false,
+                answered: false,
+                lagged: Duration::ZERO,
+            };
+            peer.clocks.asked(Kind::Version);
+            let mut version = version_message(self.world.height(tip));
+            if nature == Nature::NoFilters {
+                version.services = ServiceFlags::NETWORK | ServiceFlags::WITNESS;
+            }
+            peer.send(answer_delay, PeerMessage::Version(version));
+            self.note(format!(
+                "{id} connects, {nature:?}, {answer_delay:?}, {behind} behind"
+            ));
+            self.peers.push(peer);
+        }
+    }
+
+    fn hang_up(&mut self, index: usize, why: &str) {
+        let mut peer = self.peers.remove(index);
+        let _ = peer.hang_up.take().unwrap().send(());
+        if why == "hangs up" {
+            let last = self.random.gen_range(0..4).min(peer.line.len());
+            let honest = peer.nature == Nature::Honest;
+            let last = peer.line.drain(..last).filter_map(|sent| sent.message);
+            self.late
+                .extend(last.map(|message| (peer.id, honest, message)));
+        }
+        self.note(format!("{} ends: {why}", peer.id));
+        self.may_repeat();
+    }
+
+    // The requests that the node has sent
+    fn receive(&mut self) -> Result<(), String> {
+        self.read_warnings();
+        // Without those that were just told to go
+        let peers = self.peers.iter();
+        let peers: Vec<_> = peers
+            .filter(|p| !self.node.peer_map.is_dropped(p.id))
+            .collect();
+        let syncs = peers
+            .iter()
+            .find(|p| p.has_more && p.clocks.batches.is_empty());
+        let syncs = syncs.map(|peer| peer.id);
+        let answers = peers.iter().flat_map(|peer| &peer.clocks.answers);
+        let open: Vec<_> = answers.map(|(kind, _)| *kind).collect();
+        let chain = &self.node.chain.header_chain;
+        let batch_is_open = peers.iter().flat_map(|p| &p.clocks.batches).any(|batch| {
+            !batch.outdated && chain.height_of_hash_canonical_only(batch.stop).is_some()
+        });
+        let mut index = 0;
+        'peers: while index < self.peers.len() {
+            while let Ok(request) = self.peers[index].asked.try_recv() {
+                let peer = &mut self.peers[index];
+                let (id, world, tip) = (peer.id, &self.world, peer.tip);
+                let has = |hash: BlockHash| {
+                    let known = world.blocks.get(&hash).map(|block| block.height);
+                    known.is_some_and(|height| {
+                        height <= world.height(tip) && world.at(tip, height) == hash
+                    })
+                };
+                let shown = |hash: BlockHash| {
+                    let height = world.height(hash);
+                    height == 0
+                        || peer.shown.iter().any(|shown| {
+                            world.height(*shown) >= height && world.at(*shown, height) == hash
+                        })
+                };
+                let mut broken = None;
+                let has_question = peer
+                    .clocks
+                    .answers
+                    .iter()
+                    .any(|(kind, _)| *kind != Kind::Ping);
+                let busy = has_question || !peer.clocks.batches.is_empty();
+                let what = match request {
+                    MainThreadMessage::GetHeaders(request) => {
+                        if syncs.is_some_and(|syncs| syncs != id) {
+                            broken = Some("block headers while another peer still sends them");
+                        }
+                        let mut locators = request.locator_hashes.iter();
+                        let known = locators.find(|hash| has(**hash));
+                        let next = known.map_or(1, |known| world.height(*known) + 1);
+                        let one = peer.nature == Nature::OneHeader;
+                        let headers = world.range(next, tip).into_iter();
+                        let headers = headers.take(if one { 2 } else { 2_000 });
+                        let headers: Vec<_> = headers.map(|hash| world.header(hash)).collect();
+                        peer.clocks.asked(Kind::Headers);
+                        if one && !headers.is_empty() {
+                            peer.send(ANSWER_TIME * 9 / 10, PeerMessage::Headers(headers));
+                        } else {
+                            peer.answer(PeerMessage::Headers(headers));
+                        }
+                        if peer.nature == Nature::InventsBlocks {
+                            let invented = BlockHash::from_byte_array(self.random.gen());
+                            peer.answer(PeerMessage::NewBlocks(vec![invented]));
+                        }
+                        "headers".to_string()
+                    }
+                    MainThreadMessage::GetFilterHeaders(request) => {
+                        let question = (request.start_height, request.stop_hash);
+                        if !shown(request.stop_hash) {
+                            broken = Some("filter headers of a block it has not shown");
+                        }
+                        if peer.nature == Nature::NoFilters {
+                            broken = Some("filter headers, which it doesn't offer");
+                        } else if !peer.voted.insert(question) {
+                            broken = Some("the same filter headers from a peer again");
+                        }
+                        peer.clocks.asked(Kind::FilterHeaders(request.stop_hash));
+                        let range = world.range(request.start_height, request.stop_hash);
+                        let before = world.blocks[&range[0]].parent;
+                        let before = before.map(|hash| world.blocks[&hash].filter_header);
+                        let filters = range.iter().map(|hash| &world.blocks[hash].filter);
+                        let mut hashes: Vec<_> = filters.map(|f| FilterHash::hash(f)).collect();
+                        if peer.nature == Nature::FalseFilterHeaders {
+                            *hashes.last_mut().unwrap() = FilterHash::all_zeros();
+                        }
+                        peer.answer(PeerMessage::FilterHeaders(CFHeaders {
+                            filter_type: 0,
+                            stop_hash: request.stop_hash,
+                            previous_filter_header: before.unwrap_or(FilterHeader::all_zeros()),
+                            filter_hashes: hashes,
+                        }));
+                        let stop = world.height(request.stop_hash);
+                        format!("filter headers {} to {stop}", request.start_height)
+                    }
+                    MainThreadMessage::GetFilters(request) => {
+                        if !shown(request.stop_hash) {
+                            broken = Some("filters of a block it has not shown");
+                        }
+                        if batch_is_open {
+                            broken = Some("filters while others are on their way");
+                        } else if !self.all_agreed {
+                            broken = Some("filters before all filter headers are agreed on");
+                        }
+                        peer.clocks.asked(Kind::Filters);
+                        let now = Instant::now();
+                        let stop = request.stop_hash;
+                        if peer.clocks.measured.is_none_or(|batch| batch.0 != stop) {
+                            peer.clocks.measured = Some((stop, now, now));
+                        }
+                        peer.clocks.batches.push_back(Batch {
+                            stop,
+                            outdated: false,
+                        });
+                        let mut range = world.range(request.start_height, request.stop_hash);
+                        if peer.nature == Nature::LastFilterFirst {
+                            range.reverse();
+                        }
+                        let false_one = range.len() / 2;
+                        for (n, hash) in range.into_iter().enumerate() {
+                            let mut filter = world.blocks[&hash].filter.clone();
+                            if peer.nature == Nature::FalseFilter && n == false_one {
+                                filter[0] ^= 1;
+                            }
+                            let filter = PeerMessage::Filter(CFilter {
+                                filter_type: 0,
+                                block_hash: hash,
+                                filter,
+                            });
+                            if peer.nature == Nature::Trickles {
+                                peer.send(ANSWER_TIME * 9 / 10, filter);
+                            } else {
+                                peer.answer(filter);
+                            }
+                        }
+                        let stop = world.height(request.stop_hash);
+                        format!("filters {} to {stop}", request.start_height)
+                    }
+                    MainThreadMessage::GetBlock(hash, _) => {
+                        if open.contains(&Kind::Block(hash)) {
+                            broken = Some("a block that another peer was asked for");
+                        }
+                        peer.clocks.asked(Kind::Block(hash));
+                        // Also a block that it has shown and that is not on its chain anymore
+                        if has(hash) || shown(hash) {
+                            peer.answer(PeerMessage::Block(world.blocks[&hash].block.clone()));
+                        } else {
+                            broken = Some("a block it doesn't have");
+                        }
+                        "a block".to_string()
+                    }
+                    MainThreadMessage::Disconnect => {
+                        let honest = self.peers[index].nature == Nature::Honest;
+                        let allowed = |warning: &Warning| {
+                            matches!(
+                                warning,
+                                Warning::ConnectionFailed(ConnectionFailure::Lagging)
+                                    | Warning::PotentialStaleTip
+                                    | Warning::PeerMisbehaved(
+                                        Misbehavior::ConflictingFilterHeaders
+                                    )
+                            )
+                        };
+                        if honest && !self.warnings.iter().any(allowed) {
+                            self.breaks(format!("an honest peer was dropped: {:?}", self.warnings));
+                        }
+                        self.dropped += 1;
+                        self.peers
+                            .iter_mut()
+                            .for_each(|peer| peer.lagged = Duration::ZERO);
+                        if self.peers[index].asked.try_recv().is_ok() {
+                            self.breaks("a peer that was told to go is asked".into());
+                        }
+                        self.hang_up(index, "told to");
+                        continue 'peers;
+                    }
+                    _ => continue,
+                };
+                self.note(format!("{id} is asked for {what}"));
+                if busy {
+                    self.breaks("asked while another question is open".into());
+                }
+                if let Some(broken) = broken {
+                    self.breaks(format!("asked for {broken}"));
+                }
+            }
+            index += 1;
+        }
+        self.warnings.clear();
+        Ok(())
+    }
+
+    fn read_warnings(&mut self) {
+        while let Ok(warning) = self.client.warn_rx.try_recv() {
+            self.heard = Instant::now();
+            self.misbehaved += usize::from(matches!(warning, Warning::PeerMisbehaved(_)));
+            self.note(format!("{warning:?}"));
+            self.warnings.push(warning);
+        }
+        while self.client.info_rx.try_recv().is_ok() {
+            self.heard = Instant::now();
+        }
+    }
+
+    // A message has arrived, and is handled as in `run`.
+    async fn deliver(&mut self, index: usize) -> Result<(), String> {
+        let peer = &mut self.peers[index];
+        let id = peer.id;
+        let honest = peer.nature == Nature::Honest;
+        peer.clocks.last_message = Instant::now();
+        let Some(message) = peer.line.pop_front().unwrap().message else {
+            peer.clocks.answered(Kind::Ping);
+            return Ok(());
+        };
+        let mut what = None;
+        match &message {
+            PeerMessage::Version(_) => peer.clocks.answered(Kind::Version),
+            PeerMessage::Headers(headers) => {
+                peer.clocks.answered(Kind::Headers);
+                peer.shown.extend(headers.last().map(Header::block_hash));
+                let last = headers.last().map(Header::block_hash);
+                let is_new = |hash| !self.node.chain.header_chain.contains(hash);
+                peer.has_more = headers.len() == 2_000 && last.is_some_and(is_new);
+                peer.answered = true;
+                what = Some(format!("{} headers", headers.len()));
+            }
+            PeerMessage::NewBlocks(blocks) => {
+                let known = |hash: &&BlockHash| self.world.blocks.contains_key(*hash);
+                peer.shown.extend(blocks.iter().filter(known));
+                what = Some("inv".into());
+            }
+            PeerMessage::FilterHeaders(answer) => {
+                peer.clocks.answered(Kind::FilterHeaders(answer.stop_hash));
+                what = Some("filter headers".into());
+            }
+            PeerMessage::Filter(filter) => {
+                peer.clocks.answered(Kind::Filters);
+                let mut outdated = true;
+                if let Some(batch) = peer.clocks.batches.front() {
+                    outdated = batch.outdated;
+                    if batch.stop == filter.block_hash {
+                        peer.clocks.batches.pop_front();
+                        what = Some("the last filter".into());
+                    }
+                }
+                peer.clocks.measured = peer.clocks.measured.and_then(|(stop, asked, _)| {
+                    (stop != filter.block_hash).then(|| (stop, asked, Instant::now()))
+                });
+                let height = self.world.height(filter.block_hash);
+                if !outdated && !self.sent.insert(filter.block_hash) {
+                    self.note(format!("filter {height} from {id} again"));
+                    self.breaks("a filter was sent twice for nothing".into());
+                }
+            }
+            PeerMessage::Block(block) => peer.clocks.answered(Kind::Block(block.block_hash())),
+            PeerMessage::FeeFilter(_) => (),
+        }
+        if let Some(what) = what {
+            self.note(format!("{id} sent {what}"));
+        }
+        self.handle(id, honest, message).await;
+        Ok(())
+    }
+
+    async fn handle(&mut self, id: PeerId, honest: bool, message: PeerMessage) {
+        self.read_warnings();
+        let node = &mut self.node;
+        if node.peer_map.is_dropped(id) {
+            return;
+        }
+        let false_filter = match &message {
+            PeerMessage::Filter(filter) => {
+                let chain = &node.chain.header_chain;
+                filter.filter != self.world.blocks[&filter.block_hash].filter
+                    && chain.filter_commitment(filter.block_hash).is_some()
+                    && !chain.is_filter_checked(&filter.block_hash)
+            }
+            _ => false,
+        };
+        let response = match message {
+            PeerMessage::Version(version) => {
+                node.peer_map.set_services(id, version.services);
+                node.handle_version(id, version).await.unwrap()
+            }
+            PeerMessage::Headers(headers) => {
+                let before = node.chain.header_chain.tip_hash();
+                let response = node.handle_headers(id, headers).await;
+                if node.chain.header_chain.tip_hash() != before {
+                    self.last_block.reset();
+                    self.progress = Instant::now();
+                }
+                response
+            }
+            PeerMessage::FilterHeaders(answer) => {
+                if let Some(response) = node.handle_cf_headers(id, answer).await {
+                    node.peer_map.broadcast(response);
+                }
+                None
+            }
+            PeerMessage::Filter(filter) => node.handle_filter(id, filter).await,
+            PeerMessage::Block(block) => node.handle_block(id, block).await,
+            PeerMessage::NewBlocks(blocks) => {
+                node.handle_inventory_blocks(id, blocks);
+                None
+            }
+            PeerMessage::FeeFilter(_) => None,
+        };
+        if let Some(response) = response {
+            self.node.peer_map.send_message(id, response);
+        }
+        let before = self.warnings.len();
+        self.read_warnings();
+        let accuses = |warning: &&Warning| {
+            matches!(warning, Warning::PeerMisbehaved(misbehavior)
+                if *misbehavior != Misbehavior::ConflictingFilterHeaders)
+        };
+        let accused = self.warnings[before..].iter().find(accuses).cloned();
+        if let Some(accused) = accused.as_ref().filter(|_| honest) {
+            self.breaks(format!("an honest peer is accused: {accused:?}"));
+        }
+        if false_filter && accused.is_none() {
+            self.breaks("a false filter is tolerated".into());
+        }
+    }
+
+    // The client gets each filter once and in order.
+    fn read_events(&mut self) -> Result<(), String> {
+        while let Ok(event) = self.client.event_rx.try_recv() {
+            self.heard = Instant::now();
+            match event {
+                Event::IndexedFilter(filter) => {
+                    self.progress = Instant::now();
+                    let (height, hash) = (filter.height(), filter.block_hash());
+                    let last = self.filters.last_key_value();
+                    let next = last.map_or(self.start, |last| last.0 + 1);
+                    if height != next {
+                        self.note(format!("filter {height} instead of {next}"));
+                        return Err("filters out of order, or twice".into());
+                    }
+                    if filter.into_contents() != self.world.blocks[&hash].filter {
+                        return Err("a false filter was taken".into());
+                    }
+                    self.filters.insert(height, hash);
+                }
+                Event::ChainUpdate(BlockHeaderChanges::Reorganized { reorganized, .. }) => {
+                    let first = reorganized
+                        .iter()
+                        .map(|header| header.height)
+                        .min()
+                        .unwrap();
+                    self.filters.split_off(&first);
+                    self.start = self.start.min(first);
+                    self.note(format!(
+                        "the client knows of the reorganization from {first}"
+                    ));
+                    self.may_repeat();
+                }
+                Event::FiltersSynced(update) => {
+                    let tip = update.tip();
+                    let read = self.filters.last_key_value().map(|last| *last.1);
+                    if tip.height() >= self.start && read != Some(tip.block_hash()) {
+                        return Err("synced, but not all filters came".into());
+                    }
+                    self.note(format!("synced to {}", tip.height()));
+                    self.synced_to = Some(tip.block_hash());
+                }
+                Event::ChainUpdate(_) => (),
+            }
+        }
+        if let Some((hash, mut wanted)) = self.wanted_block.take() {
+            match wanted.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    self.wanted_block = Some((hash, wanted))
+                }
+                _ => self.progress = Instant::now(),
+            }
+        }
+        Ok(())
+    }
+
+    fn random_event(&mut self) {
+        let best = self.world.best();
+        let peers = self.peers.len();
+        match self.random.gen_range(0..100) {
+            0..=29 => {
+                let block = self.world.mine(best);
+                self.spread(block);
+            }
+            30..=44 => {
+                let replaced = self.random.gen_range(1..=3);
+                let mut tip = self.world.at(best, self.world.height(best) - replaced);
+                for _ in 0..=replaced {
+                    tip = self.world.mine(tip);
+                }
+                self.note(format!("{replaced} blocks are replaced"));
+                self.spread(tip);
+            }
+            // Another block of the same height, that one peer has
+            45..=49 if peers > 0 => {
+                let parent = self.world.at(best, self.world.height(best) - 1);
+                let block = self.world.mine(parent);
+                let index = self.random.gen_range(0..peers);
+                self.peers[index].next_tip = Some((Instant::now(), block));
+                let id = self.peers[index].id;
+                self.note(format!("{id} is on another branch"));
+            }
+            50..=59 => {
+                let height = self.random.gen_range(0..=self.world.height(best));
+                let synced = matches!(
+                    self.node.state,
+                    NodeState::FilterHeadersSynced | NodeState::FiltersSynced
+                );
+                // Otherwise it is ignored
+                if synced && height <= self.node.chain.header_chain.height() {
+                    self.note(format!("the client looks back to {height}"));
+                    self.filters.clear();
+                    self.start = height + 1;
+                    self.may_repeat();
+                    self.synced_to = None;
+                    self.node.rescan(Some(height));
+                    self.all_agreed = false;
+                }
+            }
+            60..=61 if peers > 0 => {
+                self.note("all hang up".into());
+                while !self.peers.is_empty() {
+                    self.hang_up(0, "hangs up");
+                }
+            }
+            62..=67 if peers > 0 => {
+                let index = self.random.gen_range(0..peers);
+                self.hang_up(index, "hangs up");
+            }
+            68..=73 if peers > 0 => {
+                let index = self.random.gen_range(0..peers);
+                self.peers[index].silent = true;
+                self.peers[index].line.clear();
+                let id = self.peers[index].id;
+                self.note(format!("{id} goes silent"));
+            }
+            74..=81 => {
+                let time = Duration::from_secs(self.random.gen_range(1..20));
+                self.queue_is_full(Some(Instant::now() + time));
+            }
+            82..=90 if self.wanted_block.is_none() => {
+                let chain = &self.node.chain.header_chain;
+                let height = self.random.gen_range(0..=chain.height());
+                if let Some(hash) = chain.block_hash_at_height(height).filter(|_| height > 0) {
+                    let (sender, receiver) = oneshot::channel();
+                    let request = ClientRequest::new((hash, None), sender);
+                    self.node.block_queue.add(request);
+                    self.wanted_block = Some((hash, receiver));
+                    self.note(format!("the client wants block {height}"));
+                }
+            }
+            _ => (),
+        }
+    }
+
+    // The peers get a new block at different times.
+    fn spread(&mut self, block: BlockHash) {
+        self.world.best = Some(block);
+        self.note(format!("new block {}", self.world.height(block)));
+        for peer in &mut self.peers {
+            if peer.nature == Nature::KeepsQuiet {
+                continue;
+            }
+            let after = Duration::from_millis(self.random.gen_range(0..6_000));
+            peer.next_tip = Some((Instant::now() + after, block));
+        }
+    }
+
+    fn take_on_blocks(&mut self) {
+        for peer in &mut self.peers {
+            let Some((_, block)) = peer.next_tip.take_if(|(at, _)| *at <= Instant::now()) else {
+                continue;
+            };
+            let before = std::mem::replace(&mut peer.tip, block);
+            if !peer.announces || peer.silent {
+                continue;
+            }
+            let height = self.world.height(before);
+            let first = height.min(self.world.height(block)).saturating_sub(10);
+            let mut new = self.world.range(first, block);
+            new.retain(|hash| {
+                let new = self.world.height(*hash);
+                new > height || self.world.at(before, new) != *hash
+            });
+            let Some(first) = new.first() else { continue };
+            // Without the header if the client may lack the block before, as Bitcoin Core does
+            let parent = self.world.blocks[first].parent.unwrap();
+            let connects = self.node.chain.header_chain.contains(parent);
+            let message = if connects && self.random.gen_bool(0.6) {
+                PeerMessage::Headers(new.iter().map(|hash| self.world.header(*hash)).collect())
+            } else {
+                PeerMessage::NewBlocks(vec![block])
+            };
+            // Bitcoin Core announces blocks also between the filters of a batch
+            if self.random.gen_bool(0.7) && !peer.line.is_empty() {
+                let sent = Sent {
+                    ready: Instant::now(),
+                    bytes_left: size(&message),
+                    message: Some(message),
+                };
+                peer.line.insert(1, sent);
+            } else {
+                peer.send(Duration::ZERO, message);
+            }
+        }
+    }
+
+    fn queue_is_full(&mut self, until: Option<Instant>) {
+        const FULL: usize = 1 << 40;
+        let bytes = &self.node.dialog.pending_event_bytes;
+        match (self.queue_full_until.is_some(), until.is_some()) {
+            (false, true) => bytes.fetch_add(FULL, Ordering::Relaxed),
+            (true, false) => bytes.fetch_sub(FULL, Ordering::Relaxed),
+            _ => 0,
+        };
+        self.queue_full_until = until;
+        self.note(format!("the queue is full: {}", until.is_some()));
+    }
+
+    // A clock that ends in replacing a lagging peer has to end indeed.
+    fn check_lagging(&mut self, step: Duration) {
+        let chain = &self.node.chain.header_chain;
+        let (newest, height) = (chain.tip_hash(), chain.height());
+        if std::mem::replace(&mut self.newest, newest) != newest {
+            self.peers
+                .iter_mut()
+                .for_each(|peer| peer.lagged = Duration::ZERO);
+        }
+        let mut late = false;
+        for peer in &mut self.peers {
+            let shown = |hash: &BlockHash| {
+                self.world.height(*hash) >= height && self.world.at(*hash, height) == newest
+            };
+            let others = |(kind, _): &(Kind, Instant)| !matches!(kind, Kind::Headers | Kind::Ping);
+            let busy = !peer.clocks.batches.is_empty() || peer.clocks.answers.iter().any(others);
+            if height == 0 || peer.shown.iter().any(shown) {
+                peer.lagged = Duration::ZERO;
+            } else if peer.answered && !busy {
+                peer.lagged += step;
+                late |= peer.lagged > LAGGING_TIME;
+            }
+        }
+        if late {
+            self.breaks("a peer that lags is not replaced".into());
+        }
+    }
+
+    // If something is missing: is an answer on its way that helps, or does a clock run?
+    fn check(&mut self) -> Result<(), String> {
+        let more = |peer: &SimulatedPeer| peer.has_more && peer.clocks.batches.is_empty();
+        let more = self.peers.iter().any(more);
+        let chain = &self.node.chain.header_chain;
+        let forgotten = |hash: &BlockHash| {
+            chain.height_of_hash_canonical_only(*hash).is_some()
+                && chain.filter_hash(*hash).is_none()
+        };
+        if self.agreed_to.as_ref().is_some_and(forgotten) {
+            self.all_agreed = false;
+            self.agreed_to = None;
+        }
+        let synced = self.node.chain.is_cf_headers_synced();
+        if synced && self.node.state != NodeState::Behind && !more {
+            self.all_agreed = true;
+            self.agreed_to = Some(chain.tip_hash());
+        }
+        let synced = self.node.state == NodeState::FiltersSynced;
+        if (synced && self.wanted_block.is_none()) || self.queue_full_until.is_some() {
+            self.still_since = None;
+            self.progress = Instant::now();
+            self.heard = Instant::now();
+            return Ok(());
+        }
+        // An outdated question still ends within its time, and the peer gets the next one then.
+        let helps = |peer: &SimulatedPeer| {
+            let mut answers = peer.clocks.answers.iter();
+            answers.any(|(kind, _)| *kind != Kind::Ping) || peer.clocks.measured.is_some()
+        };
+        if self.peers.iter().any(helps) || self.node.peer_map.waits_for_lagging_peer() {
+            self.still_since = None;
+        } else if self.still_since.get_or_insert(Instant::now()).elapsed() > 4 * TICK && !synced {
+            return Err(format!("nobody is asked, {:?}", self.node.state));
+        }
+        if self.progress.elapsed() > Duration::from_secs(240) {
+            return Err(format!(
+                "no progress for 240 seconds, {:?}",
+                self.node.state
+            ));
+        }
+        if self.heard.elapsed() > Duration::from_secs(60) && !synced {
+            self.breaks("the client heard nothing for a minute".into());
+        }
+        if self.misbehaved > self.dropped {
+            self.breaks("more than one warning for a peer".into());
+        }
+        Ok(())
+    }
+
+    // One line for all: whoever sends gets the same part of it.
+    async fn time_passes(&mut self, next_event: Instant) {
+        let now = Instant::now();
+        let heads = || self.peers.iter().filter_map(|peer| peer.line.front());
+        let sending = heads().filter(|sent| sent.ready <= now).count();
+        let rate = self.speed / sending.max(1) as f64;
+        let mut step = TICK;
+        for sent in heads() {
+            step = step.min(if sent.ready <= now {
+                Duration::from_secs_f64(sent.bytes_left.max(0.0) / rate)
+            } else {
+                sent.ready - now
+            });
+        }
+        if !self.calm {
+            step = step.min(next_event.saturating_duration_since(now));
+        }
+        let step = step.max(Duration::from_millis(1));
+        for peer in &mut self.peers {
+            if let Some(sent) = peer.line.front_mut().filter(|sent| sent.ready <= now) {
+                sent.bytes_left -= rate * step.as_secs_f64();
+            }
+        }
+        tokio::time::advance(step).await;
+        self.check_lagging(step);
+    }
+
+    async fn run(&mut self, mut events: usize) -> Result<(), String> {
+        let mut next_event = Instant::now() + Duration::from_secs(1);
+        let mut calm_since = Instant::now();
+        loop {
+            self.dial().await;
+            if let Some((id, honest, message)) = self.late.pop_front() {
+                self.handle(id, honest, message).await;
+            }
+            self.node.advance_state(&mut self.last_block);
+            self.node.replace_lagging_peer();
+            self.node.ask_peers();
+            self.read_events()?;
+            self.receive()?;
+            self.check()?;
+            if self.calm {
+                let read = self.synced_to == Some(self.world.best());
+                if read && self.wanted_block.is_none() {
+                    return Ok(());
+                }
+                if calm_since.elapsed() > Duration::from_secs(1_200) {
+                    return Err(format!("not done after 20 minutes, {:?}", self.node.state));
+                }
+            }
+            let mut late = self.peers.iter().enumerate();
+            let late = late.find_map(|(index, peer)| Some((index, peer.clocks.ran_out()?)));
+            if let Some((index, what)) = late {
+                let peer = &self.peers[index];
+                if peer.nature == Nature::Honest && !peer.silent {
+                    let busy = !peer.clocks.batches.is_empty() && what != "a batch";
+                    self.breaks(format!(
+                        "an honest peer ran out of time for {what}, while it sends filters: {busy}"
+                    ));
+                }
+                self.hang_up(index, "too slow");
+                continue;
+            }
+            let arrived = self.peers.iter().position(|peer| {
+                let head = peer.line.front();
+                head.is_some_and(|sent| sent.ready <= Instant::now() && sent.bytes_left <= 0.5)
+            });
+            if let Some(index) = arrived {
+                self.deliver(index).await?;
+                continue;
+            }
+            if next_event <= Instant::now() && !self.calm {
+                if events == 0 {
+                    self.note("no more events".into());
+                    self.calm = true;
+                    calm_since = Instant::now();
+                    self.queue_is_full(None);
+                    self.peers.iter_mut().for_each(|peer| peer.announces = true);
+                    let block = self.world.mine(self.world.best());
+                    self.spread(block);
+                } else {
+                    events -= 1;
+                    self.random_event();
+                    // Some follow at once, some much later
+                    let exponent = self.random.gen_range(0..15);
+                    next_event = Instant::now() + Duration::from_millis(1 << exponent);
+                }
+                continue;
+            }
+            self.take_on_blocks();
+            self.peers.iter_mut().for_each(SimulatedPeer::ping);
+            if self
+                .queue_full_until
+                .is_some_and(|until| until <= Instant::now())
+            {
+                self.queue_is_full(None);
+            }
+            self.time_passes(next_event).await;
+        }
+    }
+}
+
+async fn simulate(seed: u64) -> (BTreeSet<String>, Vec<String>) {
+    let mut simulation = Simulation::new(seed);
+    let events = simulation.random.gen_range(3..60);
+    if let Err(why) = simulation.run(events).await {
+        simulation.breaks(why);
+    }
+    (simulation.broken, simulation.log)
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_events() {
+    let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+    if let Some(seed) = number("SEED") {
+        let (broken, log) = simulate(seed).await;
+        assert!(broken.is_empty(), "{}\n{broken:#?}", log.join("\n"));
+        return;
+    }
+    let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let first = number("FIRST").unwrap_or(0);
+    let seeds = number("SEEDS").unwrap_or(1_000);
+    for seed in first..first + seeds {
+        for rule in simulate(seed).await.0 {
+            all.entry(rule).or_default().push(seed);
+        }
+    }
+    for (rule, seeds) in &all {
+        let some = &seeds[..seeds
+            .len()
+            .min(if rule.starts_with("nobody") { 9999 } else { 8 })];
+        println!("{} times: {rule}, seeds {some:?}", seeds.len());
+    }
+    let red: BTreeSet<_> = all.values().flatten().collect();
+    assert!(red.is_empty(), "{} of {seeds} seeds", red.len());
+}
+
+// A peer that lacks a new block is asked for it at once, and then every ten seconds.
+#[tokio::test(start_paused = true)]
+async fn lagging_peers_are_asked_every_ten_seconds() {
+    let Simulation { mut node, .. } = Simulation::new(0);
+    let world = World::new(6);
+    let headers = |last: u32| {
+        let blocks = world.range(1, world.at(world.best(), last));
+        blocks.into_iter().map(|hash| world.header(hash)).collect()
+    };
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let services = ServiceFlags::COMPACT_FILTERS;
+        let (id, asked, hang_up) = node.peer_map.connect_simulated(services);
+        node.peer_map.set_services(id, services);
+        node.handle_headers(id, headers(5)).await;
+        peers.push((id, asked, hang_up));
+    }
+    // Both were asked when they had greeted
+    node.ask_peers();
+    for (id, asked, _) in &mut peers {
+        node.handle_headers(*id, Vec::new()).await;
+        while asked.try_recv().is_ok() {}
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+
+    node.handle_headers(peers[0].0, headers(6)).await;
+    let mut seconds = [Vec::new(), Vec::new()];
+    for second in 0..=25 {
+        node.replace_lagging_peer();
+        node.ask_peers();
+        for (n, (id, asked, _)) in peers.iter_mut().enumerate() {
+            while let Ok(request) = asked.try_recv() {
+                if matches!(request, MainThreadMessage::GetHeaders(_)) {
+                    seconds[n].push(second);
+                    node.handle_headers(*id, Vec::new()).await;
+                }
+            }
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(seconds, [vec![], vec![0, 10, 20]]);
+}

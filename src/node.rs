@@ -845,3 +845,6 @@ fn is_needed(chain: &Chain, question: Question) -> bool {
     matches!(question, Question::Filters(stop, true)
         if chain.header_chain.height_of_hash_canonical_only(stop).is_some())
 }
+
+#[cfg(test)]
+mod simulation;

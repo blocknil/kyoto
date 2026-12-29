@@ -1,10 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-    net::IpAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, fmt::Debug, net::IpAddr, sync::Arc, time::Duration};
 
 use crate::network::addrman::Record;
 use bitcoin::{
@@ -69,9 +63,32 @@ fn deliver(
     }
 }
 
+#[cfg(not(test))]
 fn random() -> StdRng {
     StdRng::from_entropy()
 }
+
+// So that a simulation can be repeated
+#[cfg(test)]
+thread_local! {
+    static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn seed_random(seed: u64) {
+    SEED.set(seed);
+}
+
+#[cfg(test)]
+fn random() -> StdRng {
+    SEED.set(SEED.get().wrapping_add(1 << 32));
+    StdRng::seed_from_u64(SEED.get())
+}
+
+#[cfg(not(test))]
+type Peers = std::collections::HashMap<PeerId, ManagedPeer>;
+#[cfg(test)]
+type Peers = std::collections::BTreeMap<PeerId, ManagedPeer>;
 
 // Preferred peers to connect to based on the user configuration
 type Whitelist = Vec<TrustedPeer>;
@@ -164,7 +181,7 @@ pub(crate) struct PeerMap {
     network: Network,
     block_type: BlockType,
     peer_thread_tx: Sender<PeerThreadMessage>,
-    map: HashMap<PeerId, ManagedPeer>,
+    map: Peers,
     // Told to disconnect, but some of their messages may still be waiting
     dropped: HashSet<PeerId>,
     gossip: GossipSubscriptionStatus,
@@ -194,7 +211,7 @@ impl PeerMap {
             network,
             block_type,
             peer_thread_tx,
-            map: HashMap::new(),
+            map: Peers::new(),
             dropped: HashSet::new(),
             gossip: GossipSubscriptionStatus::Unsubscribed,
             db: Arc::new(Mutex::new(AddressBook::new())),
@@ -707,6 +724,51 @@ impl PeerMap {
                 .is_none_or(|peer| peer.handle.is_finished()),
             GossipSubscriptionStatus::Unsubscribed => false,
         }
+    }
+}
+
+// For the simulation in `node`, which stands in for the network.
+#[cfg(test)]
+impl PeerMap {
+    // A connection without a network: what the peer is told, and how to end it
+    pub(crate) fn connect_simulated(
+        &mut self,
+        services: ServiceFlags,
+    ) -> (
+        PeerId,
+        Receiver<MainThreadMessage>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.current_id.increment();
+        let (main_thread_tx, main_thread_rx) = mpsc::channel(32);
+        let (hang_up, hung_up) = tokio::sync::oneshot::channel::<()>();
+        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+        let peer = ManagedPeer {
+            record: Record::new_configured(address, 18444, services),
+            broadcast_min: FeeRate::BROADCAST_MIN,
+            main_thread_tx,
+            handle: tokio::spawn(async move {
+                let _ = hung_up.await;
+                Ok(())
+            }),
+            greeted: None,
+            question: None,
+            shown: None,
+            told: None,
+            ask_for_told: false,
+            headers_asked: None,
+            answered: false,
+            has_more: false,
+            lags: None,
+            new_block: false,
+        };
+        self.map.insert(self.current_id, peer);
+        (self.current_id, main_thread_rx, hang_up)
+    }
+
+    // Is there a peer that is replaced if it goes on like this
+    pub(crate) fn waits_for_lagging_peer(&mut self) -> bool {
+        self.greeted().any(|(_, peer)| peer.lags.is_some())
     }
 }
 
