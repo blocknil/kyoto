@@ -127,6 +127,9 @@ pub struct Behavior {
     pub wrong_filter: Option<u32>,
     /// Hangs up once it has sent its filter headers.
     pub hang_up_after_filter_headers: bool,
+    /// Sends the filter of the block at this height unasked, after each answer to a request for filter headers
+    /// that doesn't start at the first block.
+    pub unasked_filter: Option<u32>,
     pub version_delay: Duration,
     /// Before each filter.
     pub filter_delay: Duration,
@@ -313,6 +316,9 @@ impl FakeNode {
                 filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
             }),
         );
+        if let Some(height) = behavior.unasked_filter.filter(|_| start > 0) {
+            send_filter(stream, chain, height);
+        }
         if behavior.hang_up_after_filter_headers {
             // What came right before the end of a connection may be lost
             thread::sleep(Duration::from_millis(500));
@@ -357,6 +363,15 @@ impl FakeNode {
         }
         true
     }
+}
+
+fn send_filter(stream: &TcpStream, chain: &FakeChain, height: u32) {
+    let filter = CFilter {
+        filter_type: 0,
+        block_hash: chain.headers[height as usize].block_hash(),
+        filter: chain.filters[height as usize].clone(),
+    };
+    send(stream, NetworkMessage::CFilter(filter));
 }
 
 // The other side may be gone already.

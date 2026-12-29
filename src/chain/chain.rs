@@ -381,6 +381,14 @@ impl Chain {
                 was_last_in_batch: false,
             });
         }
+        // After a reorg or a rescan this may still be the request from before, whose next filter is not the
+        // next one anymore.
+        let previous = header.prev_blockhash;
+        if self.header_chain.contains(previous) && !self.header_chain.is_filter_checked(&previous) {
+            return Ok(FilterCheck {
+                was_last_in_batch: false,
+            });
+        }
         request.next_height = height + 1;
         let was_last_in_batch = height.eq(&request.stop_height);
         let indexed_filter = IndexedFilter::new(height, header, filter);
@@ -1369,6 +1377,77 @@ mod tests {
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         assert!(!chain.is_cf_headers_synced());
+    }
+
+    // A batch of 100 is under way up to block 49. Then the client rescans from the first block on, or blocks
+    // from 21 on are replaced, and the peers agree before the next request goes out.
+    #[test]
+    fn a_filter_of_an_earlier_request_leaves_no_gap() {
+        fn mine(chain: &[Header], blocks: usize, extra_time: u32) -> Vec<Header> {
+            let mut header = *chain.last().unwrap();
+            let mut mined = Vec::new();
+            for _ in 0..blocks {
+                header.prev_blockhash = header.block_hash();
+                header.time += 600 + extra_time;
+                while header.validate_pow(header.target()).is_err() {
+                    header.nonce += 1;
+                }
+                mined.push(header);
+            }
+            mined
+        }
+        let contents = vec![0];
+        let filter_hash = FilterHash::hash(&contents);
+        let agree = |chain: &mut Chain| {
+            let request = chain.next_cf_header_message();
+            let previous = (0..request.start_height)
+                .fold(FilterHeader::all_zeros(), |header, _| {
+                    filter_hash.filter_header(&header)
+                });
+            let blocks = chain.header_chain.height() + 1 - request.start_height;
+            let answer = CFHeaders {
+                filter_type: 0,
+                stop_hash: request.stop_hash,
+                previous_filter_header: previous,
+                filter_hashes: vec![filter_hash; blocks as usize],
+            };
+            let answer = chain.sync_cf_headers(1.into(), answer).unwrap();
+            assert_eq!(answer, CFHeaderChanges::Extended);
+        };
+        let send = |chain: &mut Chain, height: u32| {
+            let block_hash = chain.header_chain.block_hash_at_height(height).unwrap();
+            let filter = CFilter {
+                filter_type: 0,
+                block_hash,
+                filter: contents.clone(),
+            };
+            chain.sync_filter(filter).unwrap();
+            chain.header_chain.is_filter_checked(&block_hash)
+        };
+        for reorg in [false, true] {
+            let first = genesis_block(Network::Regtest).header;
+            let headers = mine(&[first], 100, 0);
+            let genesis = ChainState::Snapshot(Snapshot::genesis(Network::Regtest));
+            let mut chain = new_chain(genesis, None, 1);
+            chain.sync_chain(headers.clone()).unwrap();
+            agree(&mut chain);
+            chain.next_filter_message();
+            assert!((0..50).all(|height| send(&mut chain, height)));
+            let missing = if reorg {
+                chain.sync_chain(mine(&headers[..20], 81, 1)).unwrap();
+                21
+            } else {
+                chain.clear_filters();
+                0
+            };
+            agree(&mut chain);
+            // The one that the earlier request was waiting for
+            assert!(!send(&mut chain, 50));
+            assert_eq!(chain.next_filter_message().start_height, missing);
+            let tip = chain.header_chain.height();
+            assert!((missing..=tip).all(|height| send(&mut chain, height)));
+            assert!(chain.is_filters_synced());
+        }
     }
 
     // What is assumed, agreed on and checked has to be one stretch from the first block on each, for any

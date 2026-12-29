@@ -725,6 +725,8 @@ async fn a_reorg_during_a_batch() {
     assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
 }
 
+// The filters still on their way fit no agreed filter header at that moment, so each time this costs the
+// honest peer that sends them.
 #[tokio::test]
 async fn a_rescan_during_a_batch() {
     let chain = FakeChain::new(300);
@@ -736,5 +738,68 @@ async fn a_rescan_during_a_batch() {
     let again = result.filters.iter().rposition(|height| *height == 101);
     let again = &result.filters[again.unwrap()..];
     assert_eq!(again, (101..=300).collect::<Vec<_>>());
-    println!("{:?}", result.warnings);
+}
+
+// Nothing of the batch that is under way is needed anymore, and its last filter doesn't count.
+#[tokio::test]
+async fn a_rescan_from_above_the_batch() {
+    let chain = FakeChain::new(2_500);
+    let behavior = Behavior {
+        filter_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let nodes = [(); 6].map(|_| FakeNode::start(&chain, behavior.clone()));
+    let mut client = start(builder(&nodes.each_ref(), 3), &chain);
+    asked(&nodes).await;
+    client.requester.rescan_from(1_200).unwrap();
+    let mut filters = synced(&mut client, chain.headers[2_500].block_hash())
+        .await
+        .filters;
+    filters.retain(|height| *height > 1_000);
+    assert_eq!(filters, (1_201..=2_500).collect::<Vec<_>>());
+}
+
+// A peer keeps back the filter of block 49 until this and the blocks before are replaced. It answers last when
+// the peers agree on the new ones, and sends the filter at once: the one that was next in the batch before.
+async fn unasked_filter_after_a_reorg() -> Option<Vec<u32>> {
+    let mut chain = FakeChain::new(50);
+    let honest = [(); 2].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let hostile = FakeNode::start(
+        &chain,
+        Behavior {
+            silent_after: Some(49),
+            unasked_filter: Some(49),
+            filter_headers_delay: Duration::from_millis(200),
+            ..Default::default()
+        },
+    );
+    let spare = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let mut nodes: Vec<_> = honest.iter().chain([&hostile]).collect();
+    nodes.extend(&spare);
+    let mut client = start(builder(&nodes, 3), &chain);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if hostile.filters_sent().len() != 49 {
+        // Another one was asked
+        return None;
+    }
+    chain.reorganize(45, 1);
+    nodes.iter().for_each(|node| node.announce(&chain));
+    let result = synced(&mut client, chain.headers[51].block_hash()).await;
+    Some(result.filters[49..].to_vec())
+}
+
+#[tokio::test]
+async fn filters_stay_in_order_after_a_reorg() {
+    let mut rounds = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        rounds.spawn(unasked_filter_after_a_reorg());
+    }
+    let mut tried = 0;
+    while let Some(filters) = rounds.join_next().await {
+        if let Some(filters) = filters.unwrap() {
+            assert_eq!(filters, (46..=51).collect::<Vec<_>>());
+            tried += 1;
+        }
+    }
+    assert!(tried > 0, "the hostile peer was never asked");
 }
