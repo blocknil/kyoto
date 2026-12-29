@@ -184,6 +184,14 @@ impl Direct {
                 NetworkMessage::Headers(headers) => Some(headers),
                 _ => None,
             })?;
+            // A node on another chain starts from its first block, and has a million of them
+            let previous = headers.last().unwrap().block_hash();
+            if more
+                .first()
+                .is_some_and(|first| first.prev_blockhash != previous)
+            {
+                return Err(Failure::Answer);
+            }
             let last = more.len() < 2_000;
             headers.extend(more);
             if last {
@@ -768,7 +776,11 @@ async fn catch_up(
 /// Waits until it has all peers, each of them said that it has filters, and sent its block headers. No peer may
 /// be asked for filters before that. Returns false if the client ends.
 async fn all_ready(requester: &Requester) -> bool {
+    let started = Instant::now();
     while let Ok(peers) = requester.peer_info().await {
+        if started.elapsed() > Duration::from_secs(180) {
+            return false;
+        }
         let ready = |(_, services): &(_, ServiceFlags)| services.has(ServiceFlags::COMPACT_FILTERS);
         if peers.len() >= REQUIRED && peers.iter().all(ready) {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -783,6 +795,7 @@ async fn all_ready(requester: &Requester) -> bool {
 async fn measure(what: &str, blocks: usize, line: Line) -> [Cost; 2] {
     let nodes = nodes().await;
     let agreed = Agreed::from(&nodes, blocks + KNOWN);
+    println!("RESULT {what}: the test itself is ready");
     // Others than those that were just asked
     let nodes: Vec<_> = nodes.into_iter().rev().collect();
     [
