@@ -1,6 +1,10 @@
 //! Which filters are requested and from whom, against scripted nodes.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
@@ -27,10 +31,9 @@ async fn each_filter_is_sent_by_one_peer() {
     let result = synced(&mut client, chain.headers[1_200].block_hash()).await;
     assert_eq!(result.filters, everything(1_200));
     assert!(nodes.iter().all(|node| node.was_asked_for_filter_headers()));
-    let mut asked = nodes.iter().filter(|n| !n.filters_wanted().is_empty());
-    let one = asked.next().unwrap();
-    assert!(asked.next().is_none(), "more than one peer was asked");
-    assert_eq!(one.filters_sent(), everything(1_200));
+    let mut batches: Vec<_> = nodes.iter().flat_map(|n| n.filters_wanted()).collect();
+    batches.sort_unstable();
+    assert_eq!(batches, [(0, Some(999)), (1_000, Some(1_200))]);
 
     // One new block: still one filter
     let mut chain = chain;
@@ -206,13 +209,9 @@ async fn after_a_pause_a_peer_that_agreed_is_asked() {
     let nodes: Vec<_> = agree.iter().chain(&lag).collect();
     let mut client = start(builder(&nodes, 2).maximum_event_queue_size(0usize), &chain);
     // Its events are left waiting until the first batch is there
-    let asked = loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(asked) = agree.iter().position(|n| n.filters_sent().len() == 1_000) {
-            break asked;
-        }
-    };
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = asked(&agree).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(agree[asked].filters_sent().len(), 1_000);
     for (n, node) in agree.iter().enumerate() {
         if n != asked {
             node.hang_up();
@@ -481,9 +480,7 @@ async fn a_block_that_is_not_agreed_on_has_to_wait() {
             .map(|node| node.filters_sent().len())
             .sum::<usize>()
     };
-    while sent() == 0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    asked(&nodes).await;
     chain.mine(1, 0);
     nodes[0].announce(&chain);
     nodes[1].take_on(&chain);
@@ -632,4 +629,111 @@ async fn opened_again_after_any_time() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+fn slow() -> Behavior {
+    Behavior {
+        filter_delay: Duration::from_millis(5),
+        ..Default::default()
+    }
+}
+
+// The index of the node that was asked, once it has sent some filters
+async fn asked(nodes: &[FakeNode]) -> usize {
+    for _ in 0..1_000 {
+        if let Some(asked) = nodes.iter().position(|n| n.filters_sent().len() > 20) {
+            return asked;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nobody sends filters");
+}
+
+fn sent(nodes: &[FakeNode]) -> Vec<u32> {
+    let mut sent: Vec<_> = nodes.iter().flat_map(|n| n.filters_sent()).collect();
+    sent.sort_unstable();
+    sent
+}
+
+#[tokio::test]
+async fn a_new_peer_doesnt_ask_for_filters_that_are_on_their_way() {
+    let chain = FakeChain::new(300);
+    let nodes = [(); 4].map(|_| FakeNode::start(&chain, slow()));
+    let mut client = start(builder(&nodes.each_ref(), 1), &chain);
+    let asked = asked(&nodes).await;
+    nodes[(asked + 1) % 3].hang_up();
+    let result = synced(&mut client, chain.headers[300].block_hash()).await;
+    assert_eq!(result.filters, everything(300));
+    assert_eq!(nodes[3].seen()[0], Seen::Connection);
+    assert_eq!(sent(&nodes), everything(300));
+}
+
+#[tokio::test]
+async fn empty_headers_dont_ask_for_filters() {
+    for messages in [10, 20_000] {
+        let chain = FakeChain::new(300);
+        let nodes = [(); 4].map(|_| FakeNode::start(&chain, slow()));
+        let mut client = start(builder(&nodes.each_ref(), 1), &chain);
+        let asked = asked(&nodes).await;
+        nodes[(asked + 1) % 3].send_empty_headers(messages);
+        let result = synced(&mut client, chain.headers[300].block_hash()).await;
+        assert_eq!(result.filters, everything(300));
+        assert_eq!(sent(&nodes), everything(300));
+        assert_eq!(nodes[asked].filters_sent(), everything(300));
+    }
+}
+
+// The others that agreed are still there, so nobody has to wait for the new peers.
+#[tokio::test]
+async fn another_peer_that_agreed_goes_on_at_once() {
+    let chain = FakeChain::new(300);
+    let agree = [(); 3].map(|_| FakeNode::start(&chain, slow()));
+    let mute = [(); 2].map(|_| {
+        let behavior = Behavior {
+            version_delay: Duration::from_secs(60),
+            ..Default::default()
+        };
+        FakeNode::start(&chain, behavior)
+    });
+    let nodes: Vec<_> = agree.iter().chain(&mute).collect();
+    let mut client = start(builder(&nodes, 2), &chain);
+    let asked = asked(&agree).await;
+    agree[asked].hang_up();
+    let hung_up = Instant::now();
+    let result = synced(&mut client, chain.headers[300].block_hash()).await;
+    assert_eq!(result.filters, everything(300));
+    // 1.5 seconds of filters
+    assert!(
+        hung_up.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        hung_up.elapsed()
+    );
+}
+
+// The last block of the batch that is under way is replaced, so its filter never comes.
+#[tokio::test]
+async fn a_reorg_during_a_batch() {
+    let mut chain = FakeChain::new(300);
+    let nodes = [(); 3].map(|_| FakeNode::start(&chain, slow()));
+    let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+    asked(&nodes).await;
+    chain.reorganize(290, 1);
+    nodes.iter().for_each(|node| node.announce(&chain));
+    let result = synced(&mut client, chain.headers[301].block_hash()).await;
+    assert_eq!(result.filters, everything(301));
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+}
+
+#[tokio::test]
+async fn a_rescan_during_a_batch() {
+    let chain = FakeChain::new(300);
+    let nodes = [(); 4].map(|_| FakeNode::start(&chain, slow()));
+    let mut client = start(builder(&nodes.each_ref(), 1), &chain);
+    asked(&nodes).await;
+    client.requester.rescan_from(100).unwrap();
+    let result = synced(&mut client, chain.headers[300].block_hash()).await;
+    let again = result.filters.iter().rposition(|height| *height == 101);
+    let again = &result.filters[again.unwrap()..];
+    assert_eq!(again, (101..=300).collect::<Vec<_>>());
+    println!("{:?}", result.warnings);
 }

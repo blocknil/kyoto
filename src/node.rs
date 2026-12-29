@@ -48,13 +48,6 @@ const LOOP_TIMEOUT: Duration = Duration::from_millis(10);
 
 type PeerRequirement = usize;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FilterDownloads {
-    #[default]
-    Running,
-    Paused,
-}
-
 /// A compact block filter node. Nodes download Bitcoin block headers, block filters, and blocks to send relevant events to a client.
 #[derive(Debug)]
 pub struct Node {
@@ -67,7 +60,8 @@ pub struct Node {
     client_rx: UnboundedReceiver<ClientMessage>,
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
-    filter_downloads: FilterDownloads,
+    // The peer that was asked for filters, until the last one of the batch arrives
+    filter_peer: Option<PeerId>,
 }
 
 impl Node {
@@ -134,7 +128,7 @@ impl Node {
                 client_rx,
                 peer_thread_rx,
                 headers_only_sync,
-                filter_downloads: Default::default(),
+                filter_peer: None,
             },
             client,
         )
@@ -192,7 +186,7 @@ impl Node {
                                     crate::debug!(format!("[{}]: filter headers", peer_thread.nonce));
                                     match self.handle_cf_headers(peer_thread.nonce, cf_headers).await {
                                         Some(response) => {
-                                            self.send_chain_message(response);
+                                            self.peer_map.broadcast(response);
                                         }
                                         None => continue,
                                     }
@@ -237,7 +231,7 @@ impl Node {
                             },
                             ClientMessage::Rescan(height_opt) => {
                                 if let Some(response) = self.rescan(height_opt) {
-                                    self.send_chain_message(response);
+                                    self.peer_map.broadcast(response);
                                 }
                             },
                             ClientMessage::GetBlock(request) => {
@@ -365,17 +359,25 @@ impl Node {
         Ok(())
     }
 
-    // Filters are checked against headers the required peers agreed on, so one copy is enough. A peer
-    // may only be asked for blocks it has, which is known of those that agreed. If none of them is left,
-    // the peers that took their place have to agree first. Peers have to be compared with each other on
-    // anything else, so that goes to all of them.
-    fn send_chain_message(&mut self, message: MainThreadMessage) {
-        if !matches!(message, MainThreadMessage::GetFilters(_)) {
-            self.peer_map.broadcast(message);
-        } else if !self
-            .peer_map
-            .send_random_of(self.chain.agreed_peers(), message)
+    // Request the next filters, unless they are on their way. Filters are checked against headers the required
+    // peers agreed on, so one copy is enough. A peer may only be asked for blocks it has, which is known of
+    // those that agreed. If none of them is left, the peers that took their place have to agree first.
+    fn request_filters(&mut self) {
+        let on_their_way = self
+            .filter_peer
+            .is_some_and(|peer| self.peer_map.is_connected(peer));
+        if on_their_way
+            || !self.chain.is_agreed_filter_missing()
+            || !self.dialog.can_fit_filter_batch()
         {
+            return;
+        }
+        let request = MainThreadMessage::GetFilters(self.chain.next_filter_message());
+        self.filter_peer = self
+            .peer_map
+            .send_random_of(self.chain.agreed_peers(), request);
+        // In any other state they are about to agree on a new block already
+        if self.filter_peer.is_none() && self.state == NodeState::FilterHeadersSynced {
             self.chain.header_chain.forget_unchecked_commitments();
             self.state = NodeState::HeadersSynced;
             self.peer_map.broadcast(MainThreadMessage::GetFilterHeaders(
@@ -423,10 +425,8 @@ impl Node {
                 if self.chain.is_filters_synced() {
                     self.state = NodeState::FiltersSynced;
                     self.emit_sync_complete();
-                } else if self.filter_downloads == FilterDownloads::Paused {
-                    if let Some(next_filters) = self.next_filter_request() {
-                        self.send_chain_message(next_filters);
-                    }
+                } else {
+                    self.request_filters();
                 }
             }
             NodeState::FiltersSynced => {
@@ -477,21 +477,8 @@ impl Node {
             return Some(MainThreadMessage::GetFilterHeaders(
                 self.chain.next_cf_header_message(),
             ));
-        } else if !self.chain.is_filters_synced() {
-            return self.next_filter_request();
         }
         None
-    }
-
-    fn next_filter_request(&mut self) -> Option<MainThreadMessage> {
-        if !self.dialog.can_fit_filter_batch() {
-            self.filter_downloads = FilterDownloads::Paused;
-            return None;
-        }
-        self.filter_downloads = FilterDownloads::Running;
-        Some(MainThreadMessage::GetFilters(
-            self.chain.next_filter_message(),
-        ))
     }
 
     // We accepted a handshake with a peer but we may disconnect if they do not support CBF
@@ -582,6 +569,7 @@ impl Node {
                     self.dialog
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
                     self.block_queue.remove(&reorgs);
+                    self.filter_peer = None;
                 }
             },
             Err(_) => {
@@ -591,14 +579,7 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        match self.next_stateful_message() {
-            // This peer may lag behind, or have taken the place of the one that was asked
-            Some(request @ MainThreadMessage::GetFilters(_)) => {
-                self.send_chain_message(request);
-                None
-            }
-            response => response,
-        }
+        self.next_stateful_message()
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
@@ -645,8 +626,9 @@ impl Node {
         match self.chain.sync_filter(filter) {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
-                if was_last_in_batch && self.chain.is_agreed_filter_missing() {
-                    return self.next_filter_request();
+                if was_last_in_batch {
+                    self.filter_peer = None;
+                    self.request_filters();
                 }
                 None
             }
@@ -756,6 +738,7 @@ impl Node {
             _ => {
                 self.headers_only_sync = false;
                 self.chain.clear_filters();
+                self.filter_peer = None;
                 if let Some(height) = height_opt {
                     self.chain.assume_checked_to(height);
                 }
@@ -766,7 +749,7 @@ impl Node {
                     ))
                 } else {
                     self.state = NodeState::FilterHeadersSynced;
-                    self.next_filter_request()
+                    None
                 }
             }
         }

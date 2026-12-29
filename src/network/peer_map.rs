@@ -322,17 +322,20 @@ impl PeerMap {
         false
     }
 
-    // Send to one of these peers in a random order, returning true if the message was sent.
-    pub fn send_random_of(&self, peers: &[PeerId], message: MainThreadMessage) -> bool {
-        let mut connected: Vec<_> = peers
-            .iter()
-            .filter_map(|id| self.map.get(id))
-            .filter(|peer| !peer.handle.is_finished())
-            .collect();
-        connected.shuffle(&mut StdRng::from_entropy());
-        connected
-            .into_iter()
-            .any(|peer| deliver(&peer.main_thread_tx, &peer.handle, message.clone()))
+    // Does this peer have a live connection
+    pub fn is_connected(&self, id: PeerId) -> bool {
+        let peer = self.map.get(&id);
+        peer.is_some_and(|peer| !peer.handle.is_finished())
+    }
+
+    // Send to one of these peers, trying them in a random order. Returns the one it was sent to.
+    pub fn send_random_of(&self, peers: &[PeerId], message: MainThreadMessage) -> Option<PeerId> {
+        let mut peers: Vec<_> = peers.iter().filter(|id| self.is_connected(**id)).collect();
+        peers.shuffle(&mut StdRng::from_entropy());
+        peers.into_iter().copied().find(|id| {
+            let peer = &self.map[id];
+            deliver(&peer.main_thread_tx, &peer.handle, message.clone())
+        })
     }
 
     // Pull a peer from the configuration if we have one. If not, select a random peer from the database,

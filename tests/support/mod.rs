@@ -203,14 +203,26 @@ impl FakeNode {
         *self.chain.lock().unwrap() = Arc::new(chain.clone());
     }
 
-    /// Takes on this chain and announces its last block.
+    /// Takes on this chain and announces the blocks that are new in it.
     pub fn announce(&self, chain: &FakeChain) {
+        let before = self.chain.lock().unwrap().headers.clone();
         self.take_on(chain);
+        let known = before.iter().zip(&chain.headers);
+        let known = known.take_while(|(before, now)| before == now).count();
         for connection in self.connections.lock().unwrap().iter() {
             send(
                 connection,
-                NetworkMessage::Headers(vec![*chain.headers.last().unwrap()]),
+                NetworkMessage::Headers(chain.headers[known..].to_vec()),
             );
+        }
+    }
+
+    /// Sends so many messages with no block header in them.
+    pub fn send_empty_headers(&self, messages: usize) {
+        let message = RawNetworkMessage::new(Magic::REGTEST, NetworkMessage::Headers(vec![]));
+        let bytes = serialize(&message).repeat(messages);
+        for mut connection in self.connections.lock().unwrap().iter() {
+            let _ = connection.write_all(&bytes);
         }
     }
 
