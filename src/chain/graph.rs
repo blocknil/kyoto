@@ -425,21 +425,16 @@ impl BlockTree {
         }
     }
 
-    pub(crate) fn assume_checked_to(&mut self, assumed_height: Height) {
+    // Filter headers are only assumed below `first_required`, also if the filters above it are not needed.
+    // The assumed ones must not have a gap, or `highest_block_node_where` doesn't find the last one.
+    pub(crate) fn assume_checked_to(&mut self, assumed_height: Height, first_required: Height) {
         let mut curr = self.tip_hash();
         while let Some(node) = self.headers.get_mut(&curr) {
             if node.height <= assumed_height {
                 node.filter_checked = true;
-                node.cf_header_assumed = true;
+                node.cf_header_assumed |= node.height < first_required;
             }
             curr = node.header.prev_blockhash
-        }
-    }
-
-    // The filter header of this block has to be requested, even if the filter doesn't.
-    pub(crate) fn require_commitment(&mut self, hash: BlockHash) {
-        if let Some(node) = self.headers.get_mut(&hash) {
-            node.cf_header_assumed = false;
         }
     }
 
@@ -747,10 +742,10 @@ mod tests {
         for header in base.into_iter().map(|hex| hex.0) {
             chain.accept_header(header);
         }
-        chain.assume_checked_to(3);
+        chain.assume_checked_to(3, Height::MAX);
         assert!(!chain.filters_synced());
         assert!(!chain.filter_headers_synced());
-        chain.assume_checked_to(4);
+        chain.assume_checked_to(4, Height::MAX);
         assert!(chain.filters_synced());
         assert!(chain.filter_headers_synced());
     }

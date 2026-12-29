@@ -399,3 +399,51 @@ async fn a_new_block_compares_known_filter_headers() {
     assert_eq!(result.filters, [301]);
     assert_eq!(mismatches(&result.warnings), [250]);
 }
+
+// Blocks that came since are read as well, whether a new one arrives first or the client starts above the
+// known ones.
+#[tokio::test]
+async fn known_filter_headers_with_new_blocks_above() {
+    for (known, blocks, rescan_from) in [
+        (400, 144, None),
+        (400, 144, Some(540)),
+        (400, 144, Some(400)),
+        (250, 288, None),
+        (163, 1_100, Some(162)),
+    ] {
+        let mut chain = FakeChain::new(known);
+        let before = chain.clone();
+        chain.mine(blocks, 0);
+        let nodes = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+        let (node, mut client) = builder(&nodes.each_ref(), 0)
+            .chain_state(ChainState::Snapshot(before.snapshot(known)))
+            .known_filter_headers(0, before.filter_headers())
+            .headers_only_sync()
+            .build();
+        tokio::spawn(node.run());
+        let mut tip = known + blocks;
+        synced(&mut client, chain.headers[tip as usize].block_hash()).await;
+        while client.requester.peer_info().await.unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let first = match rescan_from {
+            Some(height) => {
+                client.requester.rescan_from(height).unwrap();
+                height + 1
+            }
+            None => {
+                chain.mine(1, 0);
+                nodes.iter().for_each(|node| node.announce(&chain));
+                tip += 1;
+                tip
+            }
+        };
+        let result = synced(&mut client, chain.headers[tip as usize].block_hash()).await;
+        assert_eq!(result.filters, (first..=tip).collect::<Vec<_>>());
+        assert!(!result
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, Warning::PeerMisbehaved(_))));
+    }
+}

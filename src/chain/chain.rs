@@ -75,12 +75,15 @@ impl Chain {
         chain
     }
 
-    // Start after this height. The known filter headers are compared nonetheless.
+    // Start after this height. The known filter headers are compared nonetheless, so those of all blocks
+    // from there on are requested.
     pub(crate) fn assume_checked_to(&mut self, height: u32) {
-        self.header_chain.assume_checked_to(height);
-        for (hash, _) in &self.known_cf_headers {
-            self.header_chain.require_commitment(*hash);
-        }
+        let first_compared = self
+            .known_cf_headers
+            .first()
+            .and_then(|(hash, _)| self.header_chain.height_of_hash_canonical_only(*hash))
+            .unwrap_or(u32::MAX);
+        self.header_chain.assume_checked_to(height, first_compared);
     }
 
     // The last ten heights and headers in the chain
@@ -462,13 +465,14 @@ mod tests {
     use bitcoin::{
         block::Header,
         consensus::deserialize,
+        constants::genesis_block,
         p2p::message_filter::{CFHeaders, CFilter},
-        BlockHash, FilterHash, FilterHeader,
+        BlockHash, FilterHash, FilterHeader, Network,
     };
     use bitcoind::serde_json;
 
     use crate::chain::error::CFilterSyncError;
-    use crate::chain::ChainState;
+    use crate::chain::{ChainState, IndexedHeader, Snapshot};
     use crate::FilterType;
     use crate::{
         chain::Checkpoint,
@@ -479,13 +483,21 @@ mod tests {
     use super::{CFHeaderChanges, Chain};
 
     fn new_regtest(anchor: Checkpoint, peers: u8) -> Chain {
+        new_chain(ChainState::Checkpoint(anchor), None, peers)
+    }
+
+    fn new_chain(
+        chain_state: ChainState,
+        known_cf_headers: Option<(u32, Vec<FilterHeader>)>,
+        peers: u8,
+    ) -> Chain {
         let (info_tx, _) = tokio::sync::mpsc::channel::<Info>(1);
         let (warn_tx, _) = tokio::sync::mpsc::channel::<Warning>(1);
         let (event_tx, _) = tokio::sync::mpsc::unbounded_channel::<Event>();
         Chain::new(
             bitcoin::Network::Regtest,
-            ChainState::Checkpoint(anchor),
-            None,
+            chain_state,
+            known_cf_headers,
             Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
             peers,
             FilterType::Basic,
@@ -1357,5 +1369,103 @@ mod tests {
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::AddedToQueue);
         assert!(!chain.is_cf_headers_synced());
+    }
+
+    // What is assumed, agreed on and checked has to be one stretch from the first block on each, for any
+    // number of known filter headers, new blocks, and height to start after.
+    #[test]
+    fn known_cfheaders_leave_no_gap() {
+        let mut header = genesis_block(Network::Regtest).header;
+        let mut headers = vec![header];
+        for _ in 0..700 {
+            header.prev_blockhash = header.block_hash();
+            header.time += 600;
+            while header.validate_pow(header.target()).is_err() {
+                header.nonce += 1;
+            }
+            headers.push(header);
+        }
+        let filter_hash = FilterHash::hash(&[0]);
+        let mut previous = FilterHeader::all_zeros();
+        let filter_headers: Vec<_> = headers
+            .iter()
+            .map(|_| {
+                previous = filter_hash.filter_header(&previous);
+                previous
+            })
+            .collect();
+        for known in [1usize, 2, 60, 99, 100, 101, 163, 250, 400] {
+            for behind in (0..=300).step_by(37) {
+                let tip = (known + behind - 1) as u32;
+                // Nothing but the known ones, a sync of block headers only, and rescans from everywhere
+                let starts = (0..=tip).step_by(41).chain([known as u32 - 1, tip]);
+                for start in std::iter::once(None).chain(starts.map(Some)) {
+                    let context = format!("{known} known, {behind} behind, start after {start:?}");
+                    let snapshot = headers[..known].iter().zip(0..);
+                    let snapshot =
+                        snapshot.map(|(header, height)| IndexedHeader::new(height, *header));
+                    let mut chain = new_chain(
+                        ChainState::Snapshot(Snapshot::new(snapshot).unwrap()),
+                        Some((0, filter_headers[..known].to_vec())),
+                        1,
+                    );
+                    chain
+                        .sync_chain(headers[known..known + behind].to_vec())
+                        .unwrap();
+                    if let Some(start) = start {
+                        // Either with the state of a sync before, or without
+                        if start % 2 == 0 {
+                            chain.clear_filters();
+                        }
+                        chain.assume_checked_to(start);
+                    }
+                    let one_stretch = |chain: &Chain, what: &str| {
+                        let nodes: Vec<_> = chain.header_chain.iter_data().collect();
+                        let agreed = nodes
+                            .iter()
+                            .rev()
+                            .map(|n| n.cf_header_assumed || n.filter_commitment.is_some());
+                        let checked = nodes.iter().rev().map(|n| n.filter_checked);
+                        assert!(
+                            agreed.is_sorted_by(|a, b| a >= b),
+                            "{context}: agreed, {what}"
+                        );
+                        assert!(
+                            checked.is_sorted_by(|a, b| a >= b),
+                            "{context}: checked, {what}"
+                        );
+                    };
+                    one_stretch(&chain, "at first");
+                    let first_compared = known.saturating_sub(100) as u32;
+                    let request = chain.next_cf_header_message();
+                    let after_start = start.map_or(first_compared, |start| start + 1);
+                    let expected = if start.is_some_and(|start| start % 2 == 1) {
+                        // Filters read before the rescan stay read
+                        first_compared
+                    } else {
+                        first_compared.min(after_start)
+                    };
+                    assert_eq!(request.start_height, expected, "{context}");
+                    assert_eq!(
+                        request.stop_hash,
+                        headers[tip as usize].block_hash(),
+                        "{context}"
+                    );
+                    let answer = CFHeaders {
+                        filter_type: 0,
+                        stop_hash: request.stop_hash,
+                        previous_filter_header: match expected {
+                            0 => FilterHeader::all_zeros(),
+                            first => filter_headers[first as usize - 1],
+                        },
+                        filter_hashes: vec![filter_hash; (tip - expected) as usize + 1],
+                    };
+                    let answer = chain.sync_cf_headers(1.into(), answer).unwrap();
+                    assert_eq!(answer, CFHeaderChanges::Extended, "{context}");
+                    assert!(chain.is_cf_headers_synced(), "{context}");
+                    one_stretch(&chain, "at last");
+                }
+            }
+        }
     }
 }
