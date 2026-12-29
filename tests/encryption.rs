@@ -1,11 +1,14 @@
 //! Connections to peers that are known to offer encryption (BIP-324).
 
 use std::{
-    io::{BufReader, Read},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::atomic::{AtomicUsize, Ordering},
+    io::{self, BufReader, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bip157::{
@@ -152,4 +155,64 @@ async fn short_packets_end_the_connection() {
         peer.join().unwrap();
     }
     assert_eq!(PANICS.load(Ordering::Relaxed), 0);
+}
+
+/// Writes to the client until `left` bytes are written, then hangs up.
+struct Cut {
+    stream: TcpStream,
+    left: Arc<AtomicUsize>,
+}
+
+impl Write for Cut {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = bytes.len().min(self.left.load(Ordering::Relaxed));
+        self.stream.write_all(&bytes[..written])?;
+        self.left.fetch_sub(written, Ordering::Relaxed);
+        if written < bytes.len() {
+            self.stream.shutdown(Shutdown::Both)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_hangs_up_is_replaced_at_once() {
+    // In the handshake after its key, right after the handshake, and in the middle of a message
+    for (in_handshake, in_message) in [(64, 0), (usize::MAX, 0), (usize::MAX, 1_000)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut hangs_up = TrustedPeer::from_socket_addr(listener.local_addr().unwrap());
+        hangs_up.set_services(ServiceFlags::P2P_V2);
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let left = Arc::new(AtomicUsize::new(in_handshake));
+            let writer = Cut {
+                stream: stream.try_clone().unwrap(),
+                left: left.clone(),
+            };
+            let role = Role::Responder;
+            if let Ok(mut peer) = Protocol::new(Network::Regtest, role, None, None, stream, writer)
+            {
+                left.store(in_message, Ordering::Relaxed);
+                let _ = peer.write(&Payload::genuine(vec![23; 20_000]));
+            }
+        });
+        let chain = FakeChain::new(10);
+        let stays = FakeNode::start(&chain, Behavior::default());
+        let (node, mut client) = Builder::new(Network::Regtest)
+            .add_peers([TrustedPeer::from_socket_addr(stays.address), hangs_up])
+            .whitelist_only()
+            .build();
+        let started = Instant::now();
+        tokio::spawn(node.run());
+        synced(&mut client, chain.headers[10].block_hash()).await;
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "{took:?}, {in_handshake}, {in_message}"
+        );
+    }
 }

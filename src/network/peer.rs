@@ -1,5 +1,11 @@
 extern crate tokio;
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{ready, Context, Poll},
+    time::Duration,
+};
 
 use crate::network::addrman::Record;
 use bip324::futures::{Protocol, ProtocolReader};
@@ -10,7 +16,7 @@ use bitcoin::{
     Network,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     net::TcpStream,
     select,
     sync::{
@@ -42,6 +48,25 @@ const LOOP_TIMEOUT: Duration = Duration::from_millis(500);
 // during a write. For a reasonable peer, this is a large grace period.
 const ABSOLUTE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const V2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+
+// Turns the end of a stream, which is a read of zero bytes, into an error. `bip324` takes it for a read that
+// has to be tried again, and would do so forever.
+struct UntilHangUp<R>(R);
+
+impl<R: AsyncRead + Unpin> AsyncRead for UntilHangUp<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.remaining();
+        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        if before > 0 && buf.remaining() == before {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 pub(crate) struct Peer {
     nonce: PeerId,
@@ -98,7 +123,7 @@ impl Peer {
         let (tx, mut rx) = mpsc::channel(32);
         let reader_tx = tx.clone();
         let (reader, mut writer) = connection.into_split();
-        let reader = BufReader::new(reader);
+        let reader = UntilHangUp(BufReader::new(reader));
         // If a peer signals for V2 we will use it, otherwise just use plaintext.
         let (mut outbound_messages, mut peer_reader) =
             if self.source.service_flags().has(ServiceFlags::P2P_V2) && !is_proxy_connection {
