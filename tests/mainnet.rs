@@ -5,6 +5,8 @@
 //!
 //! A proxy on this machine stands between the client and each node. It decrypts, sorts the messages by kind,
 //! encrypts them again, and counts the bytes on the socket to the node. TCP and IP headers are not in it.
+//! It also notes what became of each connection. The client reaches the proxy at once, so it gives a node that
+//! can't be reached the 4 seconds of an encrypted handshake and not the 5 of a connection.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -20,7 +22,7 @@ use std::{
 
 use bip157::{
     chain::{ChainState, IndexedHeader},
-    Builder, Client, Event, Network, ServiceFlags, Snapshot, TrustedPeer,
+    Builder, Client, Event, Info, Network, ServiceFlags, Snapshot, TrustedPeer,
 };
 use bip324::{
     io::{Payload, Protocol, ProtocolReader, ProtocolWriter},
@@ -95,6 +97,7 @@ async fn nodes() -> Vec<SocketAddr> {
 struct Direct {
     protocol: Protocol<BufReader<TcpStream>, TcpStream>,
     services: ServiceFlags,
+    height: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,7 +119,11 @@ impl Direct {
         let protocol = Protocol::new(network, role, None, None, reader, stream)
             .map_err(|_| Failure::Encryption)?;
         let services = ServiceFlags::NONE;
-        let mut direct = Self { protocol, services };
+        let mut direct = Self {
+            protocol,
+            services,
+            height: 0,
+        };
         let nowhere = Address::new(&([0, 0, 0, 0], 0).into(), services);
         direct.send(NetworkMessage::Version(VersionMessage {
             version: 70016,
@@ -129,8 +136,8 @@ impl Direct {
             start_height: 0,
             relay: false,
         }))?;
-        direct.services = direct.receive(|message| match message {
-            NetworkMessage::Version(version) => Some(version.services),
+        (direct.services, direct.height) = direct.receive(|message| match message {
+            NetworkMessage::Version(version) => Some((version.services, version.start_height)),
             _ => None,
         })?;
         direct.send(NetworkMessage::Verack)?;
@@ -183,6 +190,26 @@ impl Direct {
                 return Ok(headers);
             }
         }
+    }
+
+    /// What it answers to the block hashes that the client starts with: how many headers, and whether they go
+    /// on from one of these blocks.
+    fn answer_to_locators(&mut self, headers: &[Header]) -> Result<(usize, bool), Failure> {
+        let back = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1_024];
+        let hashes = back.map(|back| headers[headers.len() - 1 - back].block_hash());
+        self.send(NetworkMessage::GetHeaders(GetHeadersMessage {
+            version: 70016,
+            locator_hashes: hashes.to_vec(),
+            stop_hash: BlockHash::all_zeros(),
+        }))?;
+        let answer = self.receive(|message| match message {
+            NetworkMessage::Headers(headers) => Some(headers),
+            _ => None,
+        })?;
+        let goes_on = answer
+            .first()
+            .is_none_or(|first| hashes.contains(&first.prev_blockhash));
+        Ok((answer.len(), goes_on))
     }
 
     /// Hash and filter header of the filters of these blocks, `first` being an index in `headers`.
@@ -294,7 +321,26 @@ struct Counts {
     kinds: Mutex<BTreeMap<Kind, [u64; 2]>>,
     /// Hashes of the blocks whose filters came, one entry for each time.
     filters: Mutex<Vec<BlockHash>>,
-    connections: AtomicU64,
+    connections: Mutex<Vec<Connection>>,
+}
+
+/// What became of a connection, by when it happened.
+#[derive(Debug, Clone)]
+struct Connection {
+    started: Instant,
+    encrypted: Option<Instant>,
+    /// The height the node says it has.
+    height: Option<i32>,
+    /// Block headers that go on from none the client can know: the first one's height isn't known either.
+    stray_headers: usize,
+    last_heard: Instant,
+    ended: Option<Instant>,
+}
+
+impl Counts {
+    fn note(&self, connection: usize, change: impl FnOnce(&mut Connection)) {
+        change(&mut self.connections.lock().unwrap()[connection]);
+    }
 }
 
 /// Counts what is read and written.
@@ -341,8 +387,31 @@ fn proxy(node: SocketAddr, counts: &Arc<Counts>) -> SocketAddr {
 }
 
 fn between(client: &TcpStream, node: SocketAddr, counts: &Arc<Counts>) -> Option<()> {
+    let now = Instant::now();
+    let connection = {
+        let mut connections = counts.connections.lock().unwrap();
+        connections.push(Connection {
+            started: now,
+            encrypted: None,
+            height: None,
+            stray_headers: 0,
+            last_heard: now,
+            ended: None,
+        });
+        connections.len() - 1
+    };
+    let result = carry(client, node, counts, connection);
+    counts.note(connection, |c| c.ended = Some(Instant::now()));
+    result
+}
+
+fn carry(
+    client: &TcpStream,
+    node: SocketAddr,
+    counts: &Arc<Counts>,
+    connection: usize,
+) -> Option<()> {
     let stream = TcpStream::connect_timeout(&node, Duration::from_secs(5)).ok()?;
-    counts.connections.fetch_add(1, Relaxed);
     let counted = || Counted {
         stream: stream.try_clone().unwrap(),
         counts: counts.clone(),
@@ -355,15 +424,16 @@ fn between(client: &TcpStream, node: SocketAddr, counts: &Arc<Counts>) -> Option
     let role = Role::Responder;
     let writer = client.try_clone().unwrap();
     let to_client = Protocol::new(network, role, None, None, from_client, writer).ok()?;
+    counts.note(connection, |c| c.encrypted = Some(Instant::now()));
     let (from_node, to_node) = to_node.into_split();
     let (from_client, to_client) = to_client.into_split();
     let (client, sent) = (client.try_clone().unwrap(), counts.clone());
     let node = stream.try_clone().unwrap();
     thread::spawn(move || {
-        pass_on(from_client, to_node, &sent, 1);
+        pass_on(from_client, to_node, &sent, connection, 1);
         let _ = node.shutdown(Shutdown::Both);
     });
-    pass_on(from_node, to_client, counts, 0);
+    pass_on(from_node, to_client, counts, connection, 0);
     let _ = client.shutdown(Shutdown::Both);
     Some(())
 }
@@ -372,6 +442,7 @@ fn pass_on<R: Read, W: Write>(
     mut from: ProtocolReader<R>,
     mut to: ProtocolWriter<W>,
     counts: &Counts,
+    connection: usize,
     direction: usize,
 ) {
     while let Ok(payload) = from.read() {
@@ -384,6 +455,19 @@ fn pass_on<R: Read, W: Write>(
         if let (Ok(NetworkMessage::CFilter(filter)), true) = (&message, genuine) {
             counts.filters.lock().unwrap().push(filter.block_hash);
         }
+        if direction == 0 {
+            counts.note(connection, |c| {
+                c.last_heard = Instant::now();
+                match &message {
+                    Ok(NetworkMessage::Version(version)) => c.height = Some(version.start_height),
+                    // The lowest block the client may start from is the one of `START`
+                    Ok(NetworkMessage::Headers(headers)) if starts_too_low(headers) => {
+                        c.stray_headers = headers.len()
+                    }
+                    _ => (),
+                }
+            });
+        }
         // Around the contents: 3 bytes for the length, 1 for the kind of packet, 16 for the authentication
         let size = payload.contents().len() as u64 + 20;
         counts.kinds.lock().unwrap().entry(kind).or_default()[direction] += size;
@@ -391,6 +475,28 @@ fn pass_on<R: Read, W: Write>(
             return;
         }
     }
+}
+
+fn starts_too_low(headers: &[Header]) -> bool {
+    let start: Header = deserialize_hex(START.1).unwrap();
+    headers.first().is_some_and(|first| first.time < start.time)
+}
+
+/// Seconds in which at least one connection was open that ended before the client was done.
+fn waited(connections: &[Connection]) -> f32 {
+    let mut failed: Vec<_> = connections
+        .iter()
+        .filter_map(|c| Some((c.started, c.ended?)))
+        .collect();
+    failed.sort_unstable();
+    let mut waited = Duration::ZERO;
+    let mut until = None;
+    for (start, end) in failed {
+        let start = until.map_or(start, |until| start.max(until));
+        waited += end.saturating_duration_since(start);
+        until = Some(end.max(start));
+    }
+    waited.as_secs_f32()
 }
 
 /// Made up, but as many as a wallet looks for.
@@ -434,8 +540,9 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
         requester,
         mut event_rx,
         mut warn_rx,
-        ..
+        mut info_rx,
     } = client;
+    let mut agreed_after = None;
     let (mut read, mut matches) = (Vec::new(), 0);
     let mut warnings = Vec::new();
     let tip = loop {
@@ -443,6 +550,12 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
             event = event_rx.recv() => event.expect("no more nodes to go to"),
             Some(warning) = warn_rx.recv() => {
                 warnings.push(warning.to_string());
+                continue;
+            }
+            Some(info) = info_rx.recv() => {
+                if let (Info::CFHeadersAdded(_), None) = (info, agreed_after) {
+                    agreed_after = Some(started.elapsed());
+                }
                 continue;
             }
             _ = tokio::time::sleep(Duration::from_secs(120)) => panic!("nothing came for a while: {warnings:?}"),
@@ -461,6 +574,8 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
         }
     };
     let took = started.elapsed();
+    let connections = counts.connections.lock().unwrap().clone();
+    let finished = Instant::now();
     requester.shutdown().unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -484,8 +599,28 @@ async fn catch_up(what: &str, nodes: &[SocketAddr], agreed: &Agreed, behind: usi
     println!(
         "RESULT   {} filters on the wire, {} connections, {matches} blocks fetched, warnings: {warnings:?}",
         on_wire.len(),
-        counts.connections.load(Relaxed),
+        connections.len(),
     );
+    println!(
+        "RESULT   Seconds: {:.1} until {REQUIRED} nodes agreed, {:.1} until everything was read, {:.1} of these \
+         spent on nodes that failed",
+        agreed_after.unwrap_or_default().as_secs_f32(),
+        took.as_secs_f32(),
+        waited(&connections),
+    );
+    for c in &connections {
+        let at = |time: Instant| time.saturating_duration_since(started).as_secs_f32();
+        println!(
+            "RESULT   Node: dialed at {:.1}, encrypted at {:.1?}, last heard {:.1}, ended {:.1?} of {:.1}, height {:?}, {} stray headers",
+            at(c.started),
+            c.encrypted.map(at),
+            at(c.last_heard),
+            c.ended.map(at),
+            at(finished),
+            c.height,
+            c.stray_headers,
+        );
+    }
 
     // Each filter once and in order, from the first one missing to the last block
     let first = START.0 + blocks as u32;
@@ -564,6 +699,13 @@ async fn what_the_name_servers_give() {
                     // Not the newest blocks: a node may lag behind
                     let headers = &headers[..headers.len() - 10];
                     let gives = direct.filters(headers, headers.len() - 1).is_ok();
+                    let answer = direct.answer_to_locators(headers);
+                    if !matches!(answer, Ok((_, true))) {
+                        println!(
+                            "RESULT   a node at height {} answers {answer:?}",
+                            direct.height
+                        );
+                    }
                     (says_so, gives)
                 });
                 results.lock().unwrap().push(result);
