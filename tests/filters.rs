@@ -764,6 +764,28 @@ async fn another_peer_that_agreed_goes_on_at_once() {
     );
 }
 
+// The first peer is on a branch that has lost. It can't agree with the others, so another one takes its place.
+#[tokio::test]
+async fn a_first_peer_on_a_weaker_branch_is_replaced() {
+    for (weaker, stronger) in [(1, 2), (1, 3), (2, 3)] {
+        let mut lost = FakeChain::new(50);
+        let mut chain = lost.clone();
+        lost.mine(weaker, 1);
+        chain.mine(stronger, 2);
+        let first = FakeNode::start(&lost, Behavior::default());
+        let others = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+        let [a, b, c] = &others;
+        let mut client = start(builder(&[&first, a, b, c], 1), &chain);
+        let started = Instant::now();
+        let tip = chain.headers.last().unwrap().block_hash();
+        let result = synced(&mut client, tip).await;
+        assert_eq!(result.filters, everything(50 + stronger));
+        assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
+        let seconds = started.elapsed().as_secs();
+        assert!((9..20).contains(&seconds), "{seconds} seconds");
+    }
+}
+
 // A block that a peer can't or won't send, as these don't. Everything else goes on.
 #[tokio::test]
 async fn a_block_that_never_comes_doesnt_stop_the_filters() {

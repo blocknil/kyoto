@@ -475,7 +475,16 @@ impl Simulation {
             let (id, asked, hang_up) = self.node.peer_map.connect_simulated(ServiceFlags::NONE);
             let behind = u32::from(!self.calm && self.random.gen_bool(0.15));
             let tip = self.world.best();
-            let tip = self.world.at(tip, self.world.height(tip) - behind);
+            let mut tip = self.world.at(tip, self.world.height(tip) - behind);
+            // On a branch of its own that has less work, or at most as much
+            let branch = !self.calm && self.random.gen_bool(0.1);
+            if branch {
+                let replaced = self.random.gen_range(1..=3);
+                tip = self.world.at(tip, self.world.height(tip) - replaced);
+                for _ in 0..self.random.gen_range(1..=replaced) {
+                    tip = self.world.mine(tip);
+                }
+            }
             let nature = match self.random.gen_range(0..60) {
                 0 => Nature::Trickles,
                 1 => Nature::LastFilterFirst,
@@ -525,7 +534,7 @@ impl Simulation {
             }
             peer.send(answer_delay, PeerMessage::Version(version));
             self.note(format!(
-                "{id} connects, {nature:?}, {answer_delay:?}, {behind} behind"
+                "{id} connects, {nature:?}, {answer_delay:?}, {behind} behind, another branch: {branch}"
             ));
             self.peers.push(peer);
         }
@@ -1326,66 +1335,152 @@ async fn lagging_peers_are_asked_every_ten_seconds() {
     assert_eq!(seconds, [vec![], vec![0, 10, 20]]);
 }
 
-// The filters still wait to be read when the peer is gone, and the client has looked back in between.
-#[tokio::test(start_paused = true)]
-async fn a_peer_that_has_hung_up_is_not_accused() {
-    let Simulation {
-        mut node,
-        mut client,
-        mut last_block,
-        ..
-    } = Simulation::new(0);
-    let world = World::new(20);
-    let blocks = world.range(0, world.best());
-    let services = ServiceFlags::COMPACT_FILTERS;
-    let mut peers = Vec::new();
-    for _ in 0..PEERS {
-        let (id, asked, hang_up) = node.peer_map.connect_simulated(services);
-        node.peer_map.set_services(id, services);
-        let headers = blocks[1..].iter().map(|hash| world.header(*hash));
-        node.handle_headers(id, headers.collect()).await;
-        peers.push((id, asked, Some(hang_up)));
+type Connection = (PeerId, Receiver<MainThreadMessage>, oneshot::Sender<()>);
+
+/// A node with three peers that has blocks and filter headers, and has asked the last of them for the filters.
+struct AskedForFilters {
+    node: Node,
+    client: Client,
+    last_block: LastBlockMonitor,
+    world: World,
+    peers: Vec<Connection>,
+}
+
+impl AskedForFilters {
+    async fn new() -> Self {
+        let new = Simulation::new(0);
+        let mut this = Self {
+            node: new.node,
+            client: new.client,
+            last_block: new.last_block,
+            world: World::new(20),
+            peers: Vec::new(),
+        };
+        let services = ServiceFlags::COMPACT_FILTERS;
+        for _ in 0..PEERS {
+            let connection = this.node.peer_map.connect_simulated(services);
+            this.node.peer_map.set_services(connection.0, services);
+            let blocks = this.world.range(1, this.world.best()).into_iter();
+            let headers = blocks.map(|hash| this.world.header(hash)).collect();
+            this.node.handle_headers(connection.0, headers).await;
+            this.peers.push(connection);
+        }
+        let sender = this.agree().await;
+        let sender = this.peers.iter().position(|peer| Some(peer.0) == sender);
+        let sender = this
+            .peers
+            .remove(sender.expect("nobody is asked for filters"));
+        this.peers.push(sender);
+        this
     }
-    let answer = CFHeaders {
-        filter_type: 0,
-        stop_hash: world.best(),
-        previous_filter_header: FilterHeader::all_zeros(),
-        filter_hashes: blocks
-            .iter()
-            .map(|hash| FilterHash::hash(&world.blocks[hash].filter))
-            .collect(),
-    };
-    let mut sender = None;
-    for _ in 0..10 {
-        node.advance_state(&mut last_block);
-        node.ask_peers();
-        for (n, (id, asked, _)) in peers.iter_mut().enumerate() {
-            while let Ok(request) = asked.try_recv() {
-                match request {
-                    MainThreadMessage::GetHeaders(_) => {
-                        node.handle_headers(*id, Vec::new()).await;
+
+    // All answer until somebody is asked for filters.
+    async fn agree(&mut self) -> Option<PeerId> {
+        for _ in 0..10 {
+            self.node.advance_state(&mut self.last_block);
+            self.node.ask_peers();
+            for (id, asked, _) in &mut self.peers {
+                while let Ok(request) = asked.try_recv() {
+                    match request {
+                        MainThreadMessage::GetHeaders(_) => {
+                            self.node.handle_headers(*id, Vec::new()).await;
+                        }
+                        MainThreadMessage::GetFilterHeaders(request) => {
+                            let world = &self.world;
+                            let blocks = world.range(request.start_height, request.stop_hash);
+                            let before = world.blocks[&blocks[0]].parent;
+                            let before = before.map(|hash| world.blocks[&hash].filter_header);
+                            let filters = blocks.iter().map(|hash| &world.blocks[hash].filter);
+                            let answer = CFHeaders {
+                                filter_type: 0,
+                                stop_hash: request.stop_hash,
+                                previous_filter_header: before.unwrap_or(FilterHeader::all_zeros()),
+                                filter_hashes: filters.map(|f| FilterHash::hash(f)).collect(),
+                            };
+                            self.node.handle_cf_headers(*id, answer).await;
+                        }
+                        MainThreadMessage::GetFilters(_) => return Some(*id),
+                        _ => (),
                     }
-                    MainThreadMessage::GetFilterHeaders(_) => {
-                        node.handle_cf_headers(*id, answer.clone()).await;
-                    }
-                    MainThreadMessage::GetFilters(_) => sender = Some(n),
-                    _ => (),
                 }
             }
         }
+        None
     }
-    let (id, _, hang_up) = &mut peers[sender.expect("nobody is asked for filters")];
-    hang_up.take().unwrap().send(()).unwrap();
+
+    fn filter(&self, height: u32) -> CFilter {
+        let block_hash = self.world.at(self.world.best(), height);
+        CFilter {
+            filter_type: 0,
+            block_hash,
+            filter: self.world.blocks[&block_hash].filter.clone(),
+        }
+    }
+
+    fn accused(&mut self) -> bool {
+        let warnings = std::iter::from_fn(|| self.client.warn_rx.try_recv().ok());
+        warnings
+            .into_iter()
+            .any(|warning| matches!(warning, Warning::PeerMisbehaved(_)))
+    }
+}
+
+// The filters still wait to be read when the peer is gone, and the client has looked back in between.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_has_hung_up_is_not_accused() {
+    let mut test = AskedForFilters::new().await;
+    let (sender, _, hang_up) = test.peers.pop().unwrap();
+    hang_up.send(()).unwrap();
     tokio::task::yield_now().await;
-    node.peer_map.clean();
-    node.rescan(Some(3));
-    let filter = CFilter {
-        filter_type: 0,
-        block_hash: blocks[10],
-        filter: world.blocks[&blocks[10]].filter.clone(),
-    };
-    assert!(node.handle_filter(*id, filter).await.is_none());
-    while let Ok(warning) = client.warn_rx.try_recv() {
-        assert!(!matches!(warning, Warning::PeerMisbehaved(_)), "{warning}");
-    }
+    test.node.peer_map.clean();
+    test.node.rescan(Some(3));
+    let filter = test.filter(10);
+    test.node.handle_filter(sender, filter).await;
+    assert!(!test.accused());
+}
+
+// The rest of a batch from before a look back is passed over, but it still must not differ from what was agreed.
+#[tokio::test(start_paused = true)]
+async fn a_false_filter_of_an_outdated_batch_is_punished() {
+    let mut test = AskedForFilters::new().await;
+    let sender = test.peers.last().unwrap().0;
+    test.node.rescan(Some(3));
+    let filter = test.filter(10);
+    test.node.handle_filter(sender, filter).await;
+    assert!(!test.accused());
+    // The others agree again, but the sender is busy
+    let services = ServiceFlags::COMPACT_FILTERS;
+    let connection = test.node.peer_map.connect_simulated(services);
+    test.node.peer_map.set_services(connection.0, services);
+    let tip = test.world.header(test.world.best());
+    test.node.handle_headers(connection.0, vec![tip]).await;
+    test.peers.push(connection);
+    assert!(test.agree().await.is_some_and(|asked| asked != sender));
+    let mut filter = test.filter(11);
+    filter.filter[0] ^= 1;
+    test.node.handle_filter(sender, filter).await;
+    assert!(test.accused());
+}
+
+// A header that doesn't change our newest block is no reason to wait longer for those that lag.
+#[tokio::test(start_paused = true)]
+async fn a_block_of_another_branch_gives_no_new_time() {
+    let mut test = AskedForFilters::new().await;
+    let (quick, lagging) = (test.peers[0].0, test.peers[1].0);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let parent = test.world.best();
+    let block = test.world.mine(parent);
+    let header = test.world.header(block);
+    test.node.handle_headers(quick, vec![header]).await;
+    assert_eq!(
+        test.node.peer_map.lagging(|peer| peer.shown == Some(block)),
+        None
+    );
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let sibling = test.world.mine(parent);
+    let header = test.world.header(sibling);
+    test.node.handle_headers(quick, vec![header]).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let has_newest = |peer: &ManagedPeer| peer.shown != Some(parent);
+    assert_eq!(test.node.peer_map.lagging(has_newest), Some(lagging));
 }
