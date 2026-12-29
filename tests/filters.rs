@@ -62,24 +62,32 @@ async fn a_rescan_asks_one_peer() {
     assert_eq!(sent, result.filters);
 }
 
-// Another peer goes on where the one that was asked stopped.
+// Two blocks less
+fn behind(chain: &FakeChain) -> FakeChain {
+    let mut behind = chain.clone();
+    behind.headers.truncate(chain.headers.len() - 2);
+    behind.filters.truncate(chain.filters.len() - 2);
+    behind
+}
+
+// Another peer that agreed goes on where the one that was asked stopped, and not the one that takes its
+// place: that one lags behind.
 async fn replaced(behavior: Behavior, first_missing: u32) -> Vec<Warning> {
     let chain = FakeChain::new(500);
-    let failing = [(); 3].map(|_| FakeNode::start(&chain, behavior.clone()));
-    let spare = FakeNode::start(&chain, Behavior::default());
-    let [a, b, c] = &failing;
-    let mut client = start(builder(&[a, b, c, &spare], 1), &chain);
+    let agree = [(); 3].map(|_| FakeNode::start(&chain, behavior.clone()));
+    let lags = FakeNode::start(&behind(&chain), Behavior::default());
+    let [a, b, c] = &agree;
+    let mut client = start(builder(&[a, b, c, &lags], 1), &chain);
     let result = synced(&mut client, chain.headers[500].block_hash()).await;
     assert_eq!(result.filters, everything(500));
-    let asked = failing.iter().filter(|n| !n.filters_wanted().is_empty());
-    assert_eq!(asked.count(), 1, "more than one peer was asked at first");
-    let (from, to) = spare.filters_wanted()[0];
-    assert!(from <= first_missing, "a filter was skipped");
-    assert_eq!(to, Some(500));
-    let failed = failing.iter().find(|n| !n.filters_wanted().is_empty());
-    let connections = |seen: &&Seen| **seen == Seen::Connection;
-    let seen = failed.unwrap().seen();
-    assert_eq!(seen.iter().filter(connections).count(), 1);
+    assert_eq!(lags.filters_wanted(), []);
+    let mut asked: Vec<_> = agree.iter().flat_map(|n| n.filters_wanted()).collect();
+    asked.sort_unstable();
+    let [first, second] = asked[..] else {
+        panic!("not two requests: {asked:?}")
+    };
+    assert_eq!(first, (0, Some(500)));
+    assert!(second.0 <= first_missing, "a filter was skipped");
     result.warnings
 }
 
@@ -116,9 +124,6 @@ async fn a_peer_that_sends_a_wrong_filter_is_replaced() {
 #[tokio::test]
 async fn a_peer_that_lags_behind_is_not_asked() {
     let chain = FakeChain::new(100);
-    let mut behind = chain.clone();
-    behind.headers.truncate(99);
-    behind.filters.truncate(99);
     let agrees = FakeNode::start(&chain, Behavior::default());
     let agrees_late = FakeNode::start(
         &chain,
@@ -135,7 +140,7 @@ async fn a_peer_that_lags_behind_is_not_asked() {
         },
     );
     let lags = FakeNode::start(
-        &behind,
+        &behind(&chain),
         Behavior {
             version_delay: Duration::from_secs(3),
             ..Default::default()
@@ -148,4 +153,56 @@ async fn a_peer_that_lags_behind_is_not_asked() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(lags.seen()[0], Seen::Connection);
     assert_eq!(lags.filters_wanted(), []);
+}
+
+// Nobody is left who agreed: the new peers have to agree before one of them is asked.
+#[tokio::test]
+async fn new_peers_agree_before_they_are_asked() {
+    let chain = FakeChain::new(500);
+    let leaves = Behavior {
+        hang_up_after_filter_headers: true,
+        ..Default::default()
+    };
+    let leave = [(); 3].map(|_| FakeNode::start(&chain, leaves.clone()));
+    let lags = FakeNode::start(&behind(&chain), Behavior::default());
+    let stay = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let nodes: Vec<_> = leave.iter().chain([&lags]).chain(&stay).collect();
+    let mut client = start(builder(&nodes, 4), &chain);
+    let result = synced(&mut client, chain.headers[500].block_hash()).await;
+    assert_eq!(result.filters, everything(500));
+    assert_eq!(lags.filters_wanted(), []);
+    let sent: Vec<u32> = stay.iter().flat_map(|node| node.filters_sent()).collect();
+    assert_eq!(sent, everything(500));
+    assert!(stay.iter().all(|node| node.was_asked_for_filter_headers()));
+}
+
+// The client is slow to take the filters. When it goes on, two of the peers that agreed are gone.
+#[tokio::test]
+async fn after_a_pause_a_peer_that_agreed_is_asked() {
+    let mut chain = FakeChain::new(1_200);
+    chain.filters.iter_mut().for_each(|f| f.resize(3_000, 0));
+    let agree = [(); 3].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let lag = [(); 2].map(|_| FakeNode::start(&behind(&chain), Behavior::default()));
+    let nodes: Vec<_> = agree.iter().chain(&lag).collect();
+    let mut client = start(builder(&nodes, 2).maximum_event_queue_size(0usize), &chain);
+    // Its events are left waiting until the first batch is there
+    let asked = loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(asked) = agree.iter().position(|n| n.filters_sent().len() == 1_000) {
+            break asked;
+        }
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (n, node) in agree.iter().enumerate() {
+        if n != asked {
+            node.hang_up();
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(lag.iter().all(|node| node.seen() == [Seen::Connection]));
+    let result = synced(&mut client, chain.headers[1_200].block_hash()).await;
+    assert_eq!(result.filters, everything(1_200));
+    assert!(lag.iter().all(|node| node.filters_wanted().is_empty()));
+    let batches = [(0, Some(999)), (1_000, Some(1_200))];
+    assert_eq!(agree[asked].filters_wanted(), batches);
 }

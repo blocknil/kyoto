@@ -364,15 +364,22 @@ impl Node {
     }
 
     // Filters are checked against headers the required peers agreed on, so one copy is enough. A peer
-    // may only be asked for blocks it has, which is known of those that agreed. Peers have to be
-    // compared with each other on anything else, so that goes to all of them.
-    fn send_chain_message(&self, message: MainThreadMessage) {
-        match message {
-            MainThreadMessage::GetFilters(_) => self
-                .peer_map
-                .send_random_of(self.chain.agreed_peers(), message),
-            _ => self.peer_map.broadcast(message),
-        };
+    // may only be asked for blocks it has, which is known of those that agreed. If none of them is left,
+    // the peers that took their place have to agree first. Peers have to be compared with each other on
+    // anything else, so that goes to all of them.
+    fn send_chain_message(&mut self, message: MainThreadMessage) {
+        if !matches!(message, MainThreadMessage::GetFilters(_)) {
+            self.peer_map.broadcast(message);
+        } else if !self
+            .peer_map
+            .send_random_of(self.chain.agreed_peers(), message)
+        {
+            self.chain.header_chain.forget_unchecked_commitments();
+            self.state = NodeState::HeadersSynced;
+            self.peer_map.broadcast(MainThreadMessage::GetFilterHeaders(
+                self.chain.next_cf_header_message(),
+            ));
+        }
     }
 
     // If there are blocks in the queue, we should request them of a random peer
@@ -416,7 +423,7 @@ impl Node {
                     self.emit_sync_complete();
                 } else if self.filter_downloads == FilterDownloads::Paused {
                     if let Some(next_filters) = self.next_filter_request() {
-                        self.peer_map.send_random(next_filters);
+                        self.send_chain_message(next_filters);
                     }
                 }
             }
@@ -582,7 +589,14 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        self.next_stateful_message()
+        match self.next_stateful_message() {
+            // This peer may lag behind, or have taken the place of the one that was asked
+            Some(request @ MainThreadMessage::GetFilters(_)) => {
+                self.send_chain_message(request);
+                None
+            }
+            response => response,
+        }
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.

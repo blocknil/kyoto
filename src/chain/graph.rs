@@ -451,6 +451,13 @@ impl BlockTree {
         }
     }
 
+    // Agreement on these has to be reached again.
+    pub(crate) fn forget_unchecked_commitments(&mut self) {
+        for node in self.headers.values_mut().filter(|n| !n.filter_checked) {
+            node.filter_commitment = None;
+        }
+    }
+
     pub(crate) fn filter_headers_synced(&self) -> bool {
         self.iter_data()
             .all(|node| node.filter_commitment.is_some() || node.cf_header_assumed)

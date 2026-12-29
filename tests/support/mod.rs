@@ -4,7 +4,10 @@
 use std::{
     io::{BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -103,9 +106,11 @@ impl FakeChain {
     }
 }
 
-/// How a node misbehaves. By default it doesn't.
+/// How a node misbehaves. By default it doesn't. Of the nodes that share a clone of this, only the first
+/// one that is asked for filters sends them badly.
 #[derive(Debug, Clone, Default)]
 pub struct Behavior {
+    pub failed: Arc<AtomicBool>,
     /// Hangs up after so many filters.
     pub hang_up_after: Option<usize>,
     /// Stays connected but says nothing after so many filters.
@@ -194,6 +199,12 @@ impl FakeNode {
         }
     }
 
+    pub fn hang_up(&self) {
+        for connection in self.connections.lock().unwrap().iter() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn saw(&self, seen: Seen) {
         self.seen.lock().unwrap().push(seen);
     }
@@ -263,6 +274,10 @@ impl FakeNode {
                 filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
             }),
         );
+        if behavior.hang_up_after_filter_headers {
+            // What came right before the end of a connection may be lost
+            thread::sleep(Duration::from_millis(500));
+        }
         !behavior.hang_up_after_filter_headers
     }
 
@@ -277,16 +292,17 @@ impl FakeNode {
         let stop = chain.height_of(request.stop_hash);
         self.saw(Seen::FiltersWanted { start, stop });
         let Some(stop) = stop else { return false };
+        let fails = !behavior.failed.swap(true, Ordering::Relaxed);
         for height in start..=stop {
             let sent = self.filters_sent().len();
-            if behavior.hang_up_after == Some(sent) {
+            if fails && behavior.hang_up_after == Some(sent) {
                 return false;
             }
-            if behavior.silent_after.is_some_and(|limit| sent >= limit) {
+            if fails && behavior.silent_after == Some(sent) {
                 return true;
             }
             let mut filter = chain.filters[height as usize].clone();
-            if behavior.wrong_filter == Some(height) {
+            if fails && behavior.wrong_filter == Some(height) {
                 filter[0] ^= 1;
             }
             self.saw(Seen::FilterSent(height));
