@@ -11,7 +11,11 @@ use bitcoin::{
     p2p::{address::AddrV2, ServiceFlags},
     FeeRate, Network, OutPoint, ScriptBuf, Transaction,
 };
-use rand::{rngs::StdRng, seq::IteratorRandom, SeedableRng};
+use rand::{
+    rngs::StdRng,
+    seq::{IteratorRandom, SliceRandom},
+    SeedableRng,
+};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError, Receiver, Sender},
@@ -320,12 +324,13 @@ impl PeerMap {
 
     // Send to one of these peers in a random order, returning true if the message was sent.
     pub fn send_random_of(&self, peers: &[PeerId], message: MainThreadMessage) -> bool {
-        let connected = peers
+        let mut connected: Vec<_> = peers
             .iter()
             .filter_map(|id| self.map.get(id))
-            .filter(|peer| !peer.handle.is_finished());
+            .filter(|peer| !peer.handle.is_finished())
+            .collect();
+        connected.shuffle(&mut StdRng::from_entropy());
         connected
-            .choose_multiple(&mut StdRng::from_entropy(), peers.len())
             .into_iter()
             .any(|peer| deliver(&peer.main_thread_tx, &peer.handle, message.clone()))
     }

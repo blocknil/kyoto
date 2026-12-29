@@ -1,6 +1,6 @@
 //! Which filters are requested and from whom, against scripted nodes.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use bip157::{chain::ChainState, messages::Misbehavior, Client, Event, Snapshot, Warning};
 use support::{builder, synced, Behavior, FakeChain, FakeNode, Seen};
@@ -41,6 +41,26 @@ async fn each_filter_is_sent_by_one_peer() {
     let mut sent: Vec<u32> = nodes.iter().flat_map(|node| node.filters_sent()).collect();
     sent.sort_unstable();
     assert_eq!(sent, everything(1_201));
+}
+
+// Not always the one that answered first.
+#[tokio::test]
+async fn any_peer_that_agreed_may_be_asked() {
+    let chain = FakeChain::new(10);
+    let mut asked = HashSet::new();
+    for _ in 0..30 {
+        let nodes = [0, 20, 40].map(|delay| {
+            let behavior = Behavior {
+                filter_headers_delay: Duration::from_millis(delay),
+                ..Default::default()
+            };
+            FakeNode::start(&chain, behavior)
+        });
+        let mut client = start(builder(&nodes.each_ref(), 0), &chain);
+        synced(&mut client, chain.headers[10].block_hash()).await;
+        asked.insert(nodes.iter().position(|n| !n.filters_wanted().is_empty()));
+    }
+    assert_eq!(asked.len(), 3);
 }
 
 #[tokio::test]
