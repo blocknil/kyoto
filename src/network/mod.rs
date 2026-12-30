@@ -23,7 +23,11 @@ use bitcoin::{
     Block, BlockHash, FeeRate, Transaction, Txid, Wtxid,
 };
 use socks::{create_socks5, SocksConnection};
-use tokio::{net::TcpStream, sync::Mutex, time::Instant};
+use tokio::{
+    net::TcpStream,
+    sync::{watch, Mutex},
+    time::Instant,
+};
 
 use error::PeerError;
 
@@ -56,6 +60,10 @@ const MAX_FILTER_RESPONSE_TIME_SEC: Duration = Duration::from_secs(20);
 // The longest a whole batch of `FILTER_BATCH_SIZE` may take. Without it, a peer that sends a single filter just
 // before each timeout could hold up the sync. A full batch of 20 kB filters fits at 34 kB per second.
 const MAX_FILTER_BATCH_TIME: Duration = Duration::from_secs(60);
+
+// The longest a block may take while its bytes arrive. The largest one has 4 MB, which takes 64 seconds at
+// 0.5 Mbit per second, and a batch of filters beside it another 32.
+const MAX_BLOCK_TIME: Duration = Duration::from_secs(120);
 
 // These are the parameters of the "tried" and "new" tables
 const B_TRIED: usize = 4;
@@ -209,6 +217,8 @@ struct MessageState {
     timed_message_state: HashMap<TimeSensitiveId, Instant>,
     ping_state: PingState,
     filter_rate: FilterRate,
+    // When the last bytes of any message arrived
+    bytes_arrived: Option<watch::Receiver<Instant>>,
 }
 
 impl MessageState {
@@ -222,6 +232,7 @@ impl MessageState {
             timed_message_state: Default::default(),
             ping_state: PingState::default(),
             filter_rate: FilterRate::default(),
+            bytes_arrived: None,
         }
     }
 
@@ -264,10 +275,14 @@ impl MessageState {
     }
 
     fn unresponsive(&self) -> bool {
-        self.timed_message_state
-            .values()
-            .any(|time| time.elapsed() > self.general_timeout)
-            || self.version_handshake.is_unresponsive(self.general_timeout)
+        let bytes_arrived = self.bytes_arrived.as_ref().map(|arrived| *arrived.borrow());
+        self.timed_message_state.iter().any(|(id, asked)| {
+            // Peers answer one request after the other, so these are bytes of the block
+            let is_block = matches!(id, TimeSensitiveId::Block(_));
+            let last_progress = bytes_arrived.filter(|_| is_block).max(Some(*asked));
+            last_progress.is_some_and(|last| last.elapsed() > self.general_timeout)
+                || is_block && asked.elapsed() > MAX_BLOCK_TIME
+        }) || self.version_handshake.is_unresponsive(self.general_timeout)
     }
 }
 

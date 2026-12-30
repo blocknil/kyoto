@@ -21,7 +21,7 @@ use tokio::{
     select,
     sync::{
         mpsc::{self, Receiver, Sender},
-        Mutex,
+        watch, Mutex,
     },
     time::{Instant, MissedTickBehavior},
 };
@@ -50,8 +50,8 @@ const ABSOLUTE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const V2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 // Turns the end of a stream, which is a read of zero bytes, into an error. `bip324` takes it for a read that
-// has to be tried again, and would do so forever.
-struct UntilHangUp<R>(R);
+// has to be tried again, and would do so forever. Also notes when the last bytes arrived.
+struct UntilHangUp<R>(R, watch::Sender<Instant>);
 
 impl<R: AsyncRead + Unpin> AsyncRead for UntilHangUp<R> {
     fn poll_read(
@@ -64,6 +64,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for UntilHangUp<R> {
         if before > 0 && buf.remaining() == before {
             return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
         }
+        self.1.send_replace(Instant::now());
         Poll::Ready(Ok(()))
     }
 }
@@ -123,7 +124,9 @@ impl Peer {
         let (tx, mut rx) = mpsc::channel(32);
         let reader_tx = tx.clone();
         let (reader, mut writer) = connection.into_split();
-        let reader = UntilHangUp(BufReader::new(reader));
+        let (last_bytes, bytes_arrived) = watch::channel(start_time);
+        self.message_state.bytes_arrived = Some(bytes_arrived);
+        let reader = UntilHangUp(BufReader::new(reader), last_bytes);
         // If a peer signals for V2 we will use it, otherwise just use plaintext.
         let (mut outbound_messages, mut peer_reader) =
             if self.source.service_flags().has(ServiceFlags::P2P_V2) && !is_proxy_connection {
@@ -570,7 +573,11 @@ mod tests {
         consensus::deserialize,
         constants::genesis_block,
         hashes::Hash,
-        p2p::{address::AddrV2, message::RawNetworkMessage, message_filter::CFHeaders},
+        p2p::{
+            address::AddrV2,
+            message::RawNetworkMessage,
+            message_filter::{CFHeaders, GetCFHeaders},
+        },
         transaction::Version,
         Amount, FilterHash, FilterHeader, OutPoint, ScriptBuf, Transaction, TxIn, TxOut,
     };
@@ -805,5 +812,139 @@ mod tests {
         ));
         tokio::time::advance(peer.timeout_config.response_timeout + Duration::from_secs(1)).await;
         assert!(peer.message_state.unresponsive());
+    }
+
+    // A block of this size, of which `sent` bytes come in portions. Returns whether it is there, or the peer is
+    // dropped, and after how many seconds.
+    async fn receive_block(
+        encrypted: bool,
+        size: usize,
+        sent: usize,
+        portion: usize,
+        every: Duration,
+    ) -> (bool, u64) {
+        let network = Network::Regtest;
+        let mut block = genesis_block(network);
+        let output = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(vec![1; 100_000]),
+        };
+        block.txdata[0].output = vec![output; size / 100_000];
+        let hash = block.block_hash();
+        let (ours, theirs) = tokio::io::duplex(1_000);
+        let (last_bytes, bytes_arrived) = watch::channel(Instant::now());
+        let (reader, writer) = tokio::io::split(ours);
+        let reader = UntilHangUp(BufReader::new(reader), last_bytes);
+        let (their_reader, mut their_writer) = tokio::io::split(theirs);
+        let (mut parser, transport, _open) = if encrypted {
+            let we = Protocol::new(network, Role::Initiator, None, None, reader, writer);
+            let they = Protocol::new(
+                network,
+                Role::Responder,
+                None,
+                None,
+                their_reader,
+                their_writer,
+            );
+            let (we, they) = tokio::join!(we, they);
+            let ((reader, writer), (their_reader, encryptor)) =
+                (we.unwrap().into_split(), they.unwrap().into_split());
+            let (encryptor, writer_to_us) = encryptor.into_inner();
+            their_writer = writer_to_us;
+            let open: Box<dyn std::any::Any> = Box::new((writer, their_reader));
+            let transport = Transport::V2 { encryptor };
+            (MessageParser::V2(reader), transport, open)
+        } else {
+            let open: Box<dyn std::any::Any> = Box::new((writer, their_reader));
+            (MessageParser::V1(reader, network), Transport::V1, open)
+        };
+        let mut generator = MessageGenerator {
+            network,
+            transport,
+            block_type: BlockType::default(),
+        };
+        let bytes = generator.serialize(NetworkMessage::Block(block));
+        tokio::spawn(async move {
+            for portion in bytes[..sent.min(bytes.len())].chunks(portion) {
+                tokio::time::sleep(every).await;
+                if their_writer.write_all(portion).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let mut state = MessageState::new(Duration::from_secs(20));
+        state.bytes_arrived = Some(bytes_arrived);
+        let request = MainThreadMessage::GetBlock(hash, None);
+        let (id, asked) = request.time_sensitive_message_start().unwrap();
+        state.timed_message_state.insert(id, asked);
+        let mut message = std::pin::pin!(parser.read_message());
+        loop {
+            assert!(asked.elapsed() < Duration::from_secs(300), "no end");
+            select! {
+                message = &mut message => {
+                    assert!(matches!(message, Ok(Some(NetworkMessage::Block(_)))));
+                    return (true, asked.elapsed().as_secs());
+                }
+                _ = tokio::time::sleep(LOOP_TIMEOUT) => if state.unresponsive() {
+                    return (false, asked.elapsed().as_secs());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_block_has_more_time_while_bytes_arrive() {
+        let hash = BlockHash::all_zeros();
+        let filter_headers = GetCFHeaders {
+            filter_type: 0,
+            start_height: 0,
+            stop_hash: hash,
+        };
+        for (request, dropped) in [
+            (MainThreadMessage::GetBlock(hash, None), false),
+            (MainThreadMessage::GetFilterHeaders(filter_headers), true),
+        ] {
+            let (last_bytes, bytes_arrived) = watch::channel(Instant::now());
+            let mut state = MessageState::new(Duration::from_secs(20));
+            state.bytes_arrived = Some(bytes_arrived);
+            let (id, asked) = request.time_sensitive_message_start().unwrap();
+            state.timed_message_state.insert(id, asked);
+            tokio::time::advance(Duration::from_secs(25)).await;
+            last_bytes.send_replace(Instant::now());
+            assert_eq!(state.unresponsive(), dropped);
+        }
+    }
+
+    // At 0.5 Mbit per second.
+    #[tokio::test(start_paused = true)]
+    async fn large_blocks_arrive_on_a_slow_line() {
+        let every = Duration::from_millis(100);
+        for encrypted in [false, true] {
+            for (size, seconds) in [(1_500_000, 24), (2_000_000, 32), (3_900_000, 62)] {
+                let result = receive_block(encrypted, size, usize::MAX, 6_250, every).await;
+                assert_eq!(
+                    result,
+                    (true, seconds),
+                    "{size} bytes, encrypted {encrypted}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_doesnt_arrive_ends_the_connection() {
+        let every = Duration::from_millis(100);
+        for encrypted in [false, true] {
+            // Nothing at all, or nothing more after ten seconds
+            let silent = receive_block(encrypted, 1_500_000, 0, 6_250, every).await;
+            assert_eq!(silent, (false, 20));
+            let stops = receive_block(encrypted, 1_500_000, 625_000, 6_250, every).await;
+            assert_eq!(stops, (false, 30));
+            // Always just in time, but never done
+            let every = Duration::from_secs(19);
+            let trickles = receive_block(encrypted, 1_500_000, usize::MAX, 1, every).await;
+            assert_eq!(trickles, (false, 120));
+        }
     }
 }

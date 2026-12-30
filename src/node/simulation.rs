@@ -32,6 +32,7 @@ const ANSWER_TIME: Duration = Duration::from_secs(20);
 const BATCH_TIME: Duration = Duration::from_secs(60);
 /// A peer that lacks our newest block and is free is gone by then, if none was replaced before it
 const LAGGING_TIME: Duration = Duration::from_secs(40);
+const BLOCK_TIME: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_millis(250);
 
 struct FakeBlock {
@@ -172,6 +173,7 @@ struct Clocks {
     /// The latest one, whose time is measured: the last block, when it was asked, when a filter came
     measured: Option<(BlockHash, Instant, Instant)>,
     last_message: Instant,
+    last_bytes: Instant,
 }
 
 impl Clocks {
@@ -186,10 +188,12 @@ impl Clocks {
 
     /// The question that took too long
     fn ran_out(&self) -> Option<&'static str> {
-        let late = self
-            .answers
-            .iter()
-            .find(|(_, at)| at.elapsed() > ANSWER_TIME);
+        let late = self.answers.iter().find(|(kind, at)| match kind {
+            Kind::Block(_) => {
+                (*at).max(self.last_bytes).elapsed() > ANSWER_TIME || at.elapsed() > BLOCK_TIME
+            }
+            _ => at.elapsed() > ANSWER_TIME,
+        });
         if let Some((kind, _)) = late {
             return Some(match kind {
                 Kind::Version => "the version",
@@ -513,6 +517,7 @@ impl Simulation {
                     batches: VecDeque::new(),
                     measured: None,
                     last_message: Instant::now(),
+                    last_bytes: Instant::now(),
                 },
                 nature,
                 tip,
@@ -1182,6 +1187,7 @@ impl Simulation {
         for peer in &mut self.peers {
             if let Some(sent) = peer.line.front_mut().filter(|sent| sent.ready <= now) {
                 sent.bytes_left -= rate * step.as_secs_f64();
+                peer.clocks.last_bytes = now + step;
             }
         }
         tokio::time::advance(step).await;
