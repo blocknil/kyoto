@@ -56,8 +56,19 @@ async fn nothing_can_be_read_on_the_wire() {
     let rpc = &bitcoind.client;
     let miner = rpc.new_address().unwrap();
     rpc.generate_to_address(10, &miner).unwrap();
-    // The filters are made in the background
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The filters are made in the background, and before that bitcoind doesn't answer a question about them
+    let filters_made = async {
+        loop {
+            let index: bitcoind::serde_json::Value = rpc.call("getindexinfo", &[]).unwrap();
+            if index["basic block filter index"]["best_block_height"] == 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), filters_made)
+        .await
+        .expect("bitcoind made no filters within a minute");
     let tip = rpc.get_best_block_hash().unwrap().block_hash().unwrap();
     let address = bitcoind.params.p2p_socket.unwrap().into();
 

@@ -98,6 +98,57 @@ async fn sync_assert(best: &bitcoin::BlockHash, channel: &mut EventReceiver) {
     }
 }
 
+/// Follows a running client while blocks are made, until it is synced to the best one. It may read them one by one, and says so
+/// for each. `replaced` is the block that left the chain, if one did: the client may name it again as long as it doesn't know
+/// better. The filters from the height `next` on must all come, once and in order.
+async fn follows_to_best(
+    rpc: &bitcoind::Client,
+    channel: &mut EventReceiver,
+    replaced: Option<(BlockHash, u32)>,
+    mut next: u32,
+) {
+    let (best, height) = (best_hash(rpc), num_blocks(rpc) as u32);
+    let on_chain = |height: u32| {
+        let block = rpc.get_block_hash(height as u64).unwrap();
+        block.block_hash().unwrap()
+    };
+    let mut reorganized = false;
+    let until_best = async {
+        loop {
+            match channel.recv().await.expect("the node ended") {
+                Event::ChainUpdate(BlockHeaderChanges::Reorganized {
+                    accepted: _,
+                    reorganized: blocks,
+                }) => {
+                    assert!(!reorganized, "the same reorganization twice");
+                    let blocks = blocks.iter().map(|b| (b.header.block_hash(), b.height));
+                    assert_eq!(blocks.collect::<Vec<_>>(), Vec::from_iter(replaced));
+                    reorganized = true;
+                }
+                Event::IndexedFilter(filter) => {
+                    assert_eq!(filter.height(), next);
+                    assert_eq!(filter.block_hash(), on_chain(next));
+                    next += 1;
+                }
+                Event::FiltersSynced(update) if update.tip().block_hash() == best => break,
+                Event::FiltersSynced(update) => {
+                    let (tip, at) = (update.tip().block_hash(), update.tip().height());
+                    let not_yet_replaced = !reorganized && replaced == Some((tip, at));
+                    // Not before that block's filter
+                    let read = at + 1 == next && tip == on_chain(at);
+                    assert!(not_yet_replaced || read, "synced to {tip}");
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), until_best)
+        .await
+        .expect("not synced to the best block after a minute");
+    assert_eq!(next, height + 1, "a filter is missing");
+    assert_eq!(reorganized, replaced.is_some());
+}
+
 async fn print_logs(mut info_rx: Receiver<Info>, mut warn_rx: Receiver<Warning>) {
     loop {
         tokio::select! {
@@ -142,26 +193,9 @@ async fn live_reorg() {
     let old_height = num_blocks(rpc);
     invalidate_block(rpc, &best).await;
     mine_blocks(rpc, &miner, 2, 1).await;
-    let best = best_hash(rpc);
     // Make sure the reorg was caught
-    while let Some(message) = channel.recv().await {
-        match message {
-            bip157::messages::Event::ChainUpdate(BlockHeaderChanges::Reorganized {
-                accepted: _,
-                reorganized: blocks,
-            }) => {
-                assert_eq!(blocks.len(), 1);
-                assert_eq!(blocks.first().unwrap().header.block_hash(), old_best);
-                assert_eq!(old_height as u32, blocks.first().unwrap().height);
-            }
-            bip157::messages::Event::FiltersSynced(update) => {
-                assert_eq!(update.tip().block_hash(), best);
-                requester.shutdown().unwrap();
-                break;
-            }
-            _ => {}
-        }
-    }
+    let replaced = (old_best, old_height as u32);
+    follows_to_best(rpc, &mut channel, Some(replaced), replaced.1).await;
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }
@@ -193,28 +227,11 @@ async fn live_reorg_additional_sync() {
     let old_height = num_blocks(rpc);
     invalidate_block(rpc, &best).await;
     mine_blocks(rpc, &miner, 2, 1).await;
-    let best = best_hash(rpc);
     // Make sure the reorg was caught
-    while let Some(message) = channel.recv().await {
-        match message {
-            bip157::messages::Event::ChainUpdate(BlockHeaderChanges::Reorganized {
-                accepted: _,
-                reorganized: blocks,
-            }) => {
-                assert_eq!(blocks.len(), 1);
-                assert_eq!(blocks.first().unwrap().header.block_hash(), old_best);
-                assert_eq!(old_height as u32, blocks.first().unwrap().height);
-            }
-            bip157::messages::Event::FiltersSynced(update) => {
-                assert_eq!(update.tip().block_hash(), best);
-                break;
-            }
-            _ => {}
-        }
-    }
+    let replaced = (old_best, old_height as u32);
+    follows_to_best(rpc, &mut channel, Some(replaced), replaced.1).await;
     mine_blocks(rpc, &miner, 2, 1).await;
-    let best = best_hash(rpc);
-    sync_assert(&best, &mut channel).await;
+    follows_to_best(rpc, &mut channel, None, replaced.1 + 2).await;
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }
@@ -224,9 +241,12 @@ async fn various_client_methods() {
     setup_debug_output();
     let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
     let rpc = &bitcoind.client;
-    // Mine a lot of blocks
+    // Mine a lot of blocks. In portions: bitcoind has a minute to answer, and on macOS 500 take it longer
     let miner = rpc.new_address().unwrap();
-    mine_blocks(rpc, &miner, 500, 15).await;
+    for _ in 0..9 {
+        mine_blocks(rpc, &miner, 50, 0).await;
+    }
+    mine_blocks(rpc, &miner, 50, 15).await;
     let best = best_hash(rpc);
     let (node, client) = new_node(
         socket_addr,
