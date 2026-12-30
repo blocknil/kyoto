@@ -189,7 +189,7 @@ impl Clocks {
     /// The question that took too long
     fn ran_out(&self) -> Option<&'static str> {
         let late = self.answers.iter().find(|(kind, at)| match kind {
-            Kind::Block(_) => {
+            Kind::Block(_) | Kind::Ping => {
                 (*at).max(self.last_bytes).elapsed() > ANSWER_TIME || at.elapsed() > BLOCK_TIME
             }
             _ => at.elapsed() > ANSWER_TIME,
@@ -361,6 +361,9 @@ struct Simulation {
     )>,
     /// What the client has: the filter of which block, for each height
     filters: BTreeMap<u32, BlockHash>,
+    /// All that it has got since the start or the last look back, or doesn't want. If a block comes back after a
+    /// reorganization, its filter doesn't.
+    had: HashSet<BlockHash>,
     /// Where the filters start
     start: u32,
     synced_to: Option<BlockHash>,
@@ -398,8 +401,8 @@ impl Simulation {
             1..=4 => random.gen_range(100..600),
             _ => random.gen_range(5..60),
         };
-        // 1, 3 and 20 Mbit/s
-        let speed = [125_000.0, 375_000.0, 2_500_000.0][random.gen_range(0..3)];
+        // 0.5, 1, 3 and 20 Mbit/s
+        let speed = [62_500.0, 125_000.0, 375_000.0, 2_500_000.0][random.gen_range(0..4)];
         let (node, client) = Node::new(
             Network::Regtest,
             Config {
@@ -425,6 +428,7 @@ impl Simulation {
             speed,
             wanted_block: None,
             filters: BTreeMap::new(),
+            had: HashSet::new(),
             start: 0,
             synced_to: None,
             queue_full_until: None,
@@ -904,8 +908,12 @@ impl Simulation {
                         return Err("a false filter was taken".into());
                     }
                     self.filters.insert(height, hash);
+                    self.had.insert(hash);
                 }
-                Event::ChainUpdate(BlockHeaderChanges::Reorganized { reorganized, .. }) => {
+                Event::ChainUpdate(BlockHeaderChanges::Reorganized {
+                    reorganized,
+                    accepted,
+                }) => {
                     let first = reorganized
                         .iter()
                         .map(|header| header.height)
@@ -913,6 +921,13 @@ impl Simulation {
                         .unwrap();
                     self.filters.split_off(&first);
                     self.start = self.start.min(first);
+                    for block in accepted {
+                        let last = self.filters.last_key_value();
+                        let next = last.map_or(self.start, |last| last.0 + 1);
+                        if block.height == next && self.had.contains(&block.block_hash()) {
+                            self.filters.insert(next, block.block_hash());
+                        }
+                    }
                     self.note(format!(
                         "the client knows of the reorganization from {first}"
                     ));
@@ -981,6 +996,9 @@ impl Simulation {
                 if synced && height <= self.node.chain.header_chain.height() {
                     self.note(format!("the client looks back to {height}"));
                     self.filters.clear();
+                    let tip = self.node.chain.header_chain.tip_hash();
+                    let waived = self.world.range(0, self.world.at(tip, height));
+                    self.had = waived.into_iter().collect();
                     self.start = height + 1;
                     self.may_repeat();
                     self.synced_to = None;
@@ -1157,6 +1175,11 @@ impl Simulation {
                 self.node.state
             ));
         }
+        // A whole block may take longer, and nothing is said meanwhile
+        let mut questions = self.peers.iter().flat_map(|peer| &peer.clocks.answers);
+        if questions.any(|(kind, _)| matches!(kind, Kind::Block(_))) {
+            self.heard = Instant::now();
+        }
         if self.heard.elapsed() > Duration::from_secs(60) && !synced {
             self.breaks("the client heard nothing for a minute".into());
         }
@@ -1221,7 +1244,11 @@ impl Simulation {
             let late = late.find_map(|(index, peer)| Some((index, peer.clocks.ran_out()?)));
             if let Some((index, what)) = late {
                 let peer = &self.peers[index];
-                if peer.nature == Nature::Honest && !peer.silent {
+                // A block of 2 MB beside a batch of filters takes longer than the minute for the batch, and one of
+                // 4 MB longer than its two minutes. Known, and it costs one peer.
+                let both_are_large =
+                    self.speed < 100_000.0 && matches!(what, "a batch" | "a block");
+                if peer.nature == Nature::Honest && !peer.silent && !both_are_large {
                     let busy = !peer.clocks.batches.is_empty() && what != "a batch";
                     self.breaks(format!(
                         "an honest peer ran out of time for {what}, while it sends filters: {busy}"

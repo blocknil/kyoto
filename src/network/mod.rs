@@ -277,8 +277,9 @@ impl MessageState {
     fn unresponsive(&self) -> bool {
         let bytes_arrived = self.bytes_arrived.as_ref().map(|arrived| *arrived.borrow());
         self.timed_message_state.iter().any(|(id, asked)| {
-            // Peers answer one request after the other, so these are bytes of the block
-            let is_block = matches!(id, TimeSensitiveId::Block(_));
+            // Peers answer one request after the other, so these are bytes of the block, or of one that is sent
+            // before the answer to a ping
+            let is_block = matches!(id, TimeSensitiveId::Block(_) | TimeSensitiveId::Ping);
             let last_progress = bytes_arrived.filter(|_| is_block).max(Some(*asked));
             last_progress.is_some_and(|last| last.elapsed() > self.general_timeout)
                 || is_block && asked.elapsed() > MAX_BLOCK_TIME

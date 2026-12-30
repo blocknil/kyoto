@@ -901,15 +901,20 @@ mod tests {
             start_height: 0,
             stop_hash: hash,
         };
-        for (request, dropped) in [
-            (MainThreadMessage::GetBlock(hash, None), false),
-            (MainThreadMessage::GetFilterHeaders(filter_headers), true),
+        let id = |request: MainThreadMessage| request.time_sensitive_message_start().unwrap().0;
+        for (id, dropped) in [
+            (id(MainThreadMessage::GetBlock(hash, None)), false),
+            // It waits behind the block
+            (TimeSensitiveId::PING, false),
+            (
+                id(MainThreadMessage::GetFilterHeaders(filter_headers)),
+                true,
+            ),
         ] {
             let (last_bytes, bytes_arrived) = watch::channel(Instant::now());
             let mut state = MessageState::new(Duration::from_secs(20));
             state.bytes_arrived = Some(bytes_arrived);
-            let (id, asked) = request.time_sensitive_message_start().unwrap();
-            state.timed_message_state.insert(id, asked);
+            state.timed_message_state.insert(id, Instant::now());
             tokio::time::advance(Duration::from_secs(25)).await;
             last_bytes.send_replace(Instant::now());
             assert_eq!(state.unresponsive(), dropped);
