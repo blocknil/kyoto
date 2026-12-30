@@ -786,20 +786,25 @@ async fn a_first_peer_on_a_weaker_branch_is_replaced() {
     }
 }
 
-// A block that a peer can't or won't send, as these don't. Everything else goes on.
+// A block that a peer can't or won't send, as these don't. Everything else goes on, also with a single peer.
 #[tokio::test]
 async fn a_block_that_never_comes_doesnt_stop_the_filters() {
-    let chain = FakeChain::new(1_000);
-    let nodes = [(); 12].map(|_| FakeNode::start(&chain, slow()));
-    let builder = builder(&nodes.each_ref(), 9).response_timeout(Duration::from_secs(3));
-    let mut client = start(builder, &chain);
-    asked(&nodes).await;
-    let block = client
-        .requester
-        .request_block(chain.headers[10].block_hash());
-    let result = synced(&mut client, chain.headers[1_000].block_hash()).await;
-    assert_eq!(result.filters, everything(1_000));
-    drop(block);
+    for (count, spare) in [(12, 9), (8, 7)] {
+        let chain = FakeChain::new(1_000);
+        let nodes: Vec<_> = (0..count)
+            .map(|_| FakeNode::start(&chain, slow()))
+            .collect();
+        let builder = builder(&nodes.iter().collect::<Vec<_>>(), spare);
+        let builder = builder.response_timeout(Duration::from_secs(3));
+        let mut client = start(builder, &chain);
+        asked(&nodes).await;
+        let block = client
+            .requester
+            .request_block(chain.headers[10].block_hash());
+        let result = synced(&mut client, chain.headers[1_000].block_hash()).await;
+        assert_eq!(result.filters, everything(1_000));
+        drop(block);
+    }
 }
 
 async fn reorg_during_a_batch(blocks_before: usize) {

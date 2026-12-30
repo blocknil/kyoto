@@ -1567,6 +1567,28 @@ async fn a_block_has_the_line_to_itself_once() {
     assert_eq!(asked(&mut test), Some((connection.0, true)));
 }
 
+// With a single peer, a block that has cost one waits for the filters, but not if the client takes no more.
+#[tokio::test(start_paused = true)]
+async fn a_single_peer_sends_the_filters_first() {
+    let mut test = AskedForFilters::new().await;
+    test.node.required_peers = 1;
+    let hash = test.world.best();
+    let (sender, _receiver) = oneshot::channel();
+    test.node
+        .block_queue
+        .add(ClientRequest::new((hash, None), sender));
+    let asked = |node: &mut Node| {
+        node.ask_for_block();
+        node.peer_map
+            .is_asked(|open| matches!(open, Question::Block(..)))
+    };
+    test.node.block_asked = Some(hash);
+    assert!(!asked(&mut test.node));
+    let bytes = &test.node.dialog.pending_event_bytes;
+    bytes.fetch_add(1 << 40, Ordering::Relaxed);
+    assert!(asked(&mut test.node));
+}
+
 // A header that doesn't change our newest block is no reason to wait longer for those that lag.
 #[tokio::test(start_paused = true)]
 async fn a_block_of_another_branch_gives_no_new_time() {

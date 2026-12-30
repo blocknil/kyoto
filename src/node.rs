@@ -410,13 +410,22 @@ impl Node {
 
     // As BIP-157 recommends, blocks come from random peers.
     fn ask_for_block(&mut self) {
-        // The line has failed then, and not the peer
-        if self.peer_map.greeted().next().is_none() {
+        // The line has failed then, and not the peer. Of a single one that can't be told.
+        if self.required_peers > 1 && self.peer_map.greeted().next().is_none() {
             self.block_asked = None;
         }
         let Some((hash, block_type)) = self.block_queue.pop() else {
             return;
         };
+        // A single peer can't send filters beside a block. If it has cost one already, they go first, unless the
+        // client takes no more of them: it may be waiting for the block.
+        if self.required_peers == 1
+            && self.block_asked == Some(hash)
+            && self.state != NodeState::FiltersSynced
+            && self.dialog.can_fit_filter_batch()
+        {
+            return;
+        }
         let chain = &self.chain;
         let height = chain.header_chain.height_of_hash_canonical_only(hash);
         if self
