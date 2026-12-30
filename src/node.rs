@@ -62,6 +62,8 @@ pub struct Node {
     client_rx: UnboundedReceiver<ClientMessage>,
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
+    // The block that was asked for last
+    block_asked: Option<BlockHash>,
     // All filter headers were agreed on, and the filters are being downloaded since
     filters_begun: bool,
 }
@@ -130,6 +132,7 @@ impl Node {
                 client_rx,
                 peer_thread_rx,
                 headers_only_sync,
+                block_asked: None,
                 filters_begun: false,
             },
             client,
@@ -163,7 +166,7 @@ impl Node {
                 peer = self.peer_thread_rx.recv() => {
                     match peer {
                         // Nothing from it counts anymore
-                        Some(peer_thread) if self.peer_map.is_dropped(peer_thread.nonce) => continue,
+                        Some(peer_thread) if self.peer_map.is_gone(peer_thread.nonce) => continue,
                         Some(peer_thread) => {
                             match peer_thread.message {
                                 PeerMessage::Version(version) => {
@@ -410,16 +413,21 @@ impl Node {
         let Some((hash, block_type)) = self.block_queue.pop() else {
             return;
         };
-        let question = Question::Block(hash);
         let chain = &self.chain;
         let height = chain.header_chain.height_of_hash_canonical_only(hash);
-        if self.peer_map.is_asked(|open| open == question) {
+        if self
+            .peer_map
+            .is_asked(|open| matches!(open, Question::Block(asked, _) if asked == hash))
+        {
             return;
         }
         let has_block = |_, peer: &ManagedPeer| Some(shown_height(chain, peer)) >= height;
         if let Some(id) = self.peer_map.random_free(has_block) {
+            // It has the line to itself, unless it has cost a peer already
+            let is_new = self.block_asked.replace(hash) != Some(hash);
             let message = MainThreadMessage::GetBlock(hash, block_type);
-            self.peer_map.ask(id, question, message);
+            self.peer_map
+                .ask(id, Question::Block(hash, is_new), message);
         }
     }
 
@@ -429,7 +437,7 @@ impl Node {
         let chain = &self.chain;
         let on_their_way = self
             .peer_map
-            .is_asked(|open| matches!(open, Question::Block(_) | Question::Filters(_, true)));
+            .is_asked(|open| matches!(open, Question::Block(_, true) | Question::Filters(_, true)));
         if !self.filters_begun
             || on_their_way
             || !chain.is_agreed_filter_missing()
@@ -739,7 +747,7 @@ impl Node {
     async fn handle_block(&mut self, peer_id: PeerId, block: Block) -> Option<MainThreadMessage> {
         let block_hash = block.block_hash();
         if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
-            peer.answered(|question| *question == Question::Block(block_hash));
+            peer.answered(|q| matches!(q, Question::Block(hash, _) if *hash == block_hash));
         }
         let height = match self.chain.header_chain.height_of_hash(block_hash) {
             Some(height) => height,

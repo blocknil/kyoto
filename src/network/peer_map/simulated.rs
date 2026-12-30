@@ -60,4 +60,9 @@ impl PeerMap {
     pub(crate) fn waits_for_lagging_peer(&mut self) -> bool {
         self.greeted().any(|(_, peer)| peer.lags.is_some())
     }
+
+    // Where the connections put what has arrived
+    pub(crate) fn simulated_messages(&self) -> Sender<PeerThreadMessage> {
+        self.peer_thread_tx.clone()
+    }
 }

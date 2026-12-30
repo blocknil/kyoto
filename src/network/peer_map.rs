@@ -83,7 +83,8 @@ pub(crate) enum Question {
     Headers,
     // The first height and the last block
     FilterHeaders(u32, BlockHash),
-    Block(BlockHash),
+    // Whether no filters are requested meanwhile
+    Block(BlockHash, bool),
     // The last block, and whether the client hasn't looked back since
     Filters(BlockHash, bool),
 }
@@ -171,7 +172,7 @@ pub(crate) struct PeerMap {
     block_type: BlockType,
     peer_thread_tx: Sender<PeerThreadMessage>,
     map: Peers,
-    // Told to disconnect, but some of their messages may still be waiting
+    // Told to disconnect or gone, but some of their messages may still be waiting
     dropped: HashSet<PeerId>,
     gossip: GossipSubscriptionStatus,
     db: Arc<Mutex<AddressBook>>,
@@ -213,6 +214,8 @@ impl PeerMap {
 
     // Remove any finished connections
     pub fn clean(&mut self) {
+        let gone = self.map.iter().filter(|(_, p)| p.handle.is_finished());
+        self.dropped.extend(gone.map(|(id, _)| *id));
         self.map.retain(|_, peer| !peer.handle.is_finished());
     }
 
@@ -499,8 +502,10 @@ impl PeerMap {
         false
     }
 
-    pub fn is_dropped(&self, id: PeerId) -> bool {
-        self.dropped.contains(&id)
+    // Whether it was told to go, or has hung up
+    pub fn is_gone(&self, id: PeerId) -> bool {
+        let peer = self.map.get(&id);
+        self.dropped.contains(&id) || peer.is_some_and(|peer| peer.handle.is_finished())
     }
 
     // Pull a peer from the configuration if we have one. If not, select a random peer from the database,

@@ -560,7 +560,7 @@ impl Simulation {
         // Without those that were just told to go
         let peers = self.peers.iter();
         let peers: Vec<_> = peers
-            .filter(|p| !self.node.peer_map.is_dropped(p.id))
+            .filter(|p| !self.node.peer_map.is_gone(p.id))
             .collect();
         let syncs = peers
             .iter()
@@ -823,7 +823,7 @@ impl Simulation {
     async fn handle(&mut self, id: PeerId, honest: bool, message: PeerMessage) {
         self.read_warnings();
         let node = &mut self.node;
-        if node.peer_map.is_dropped(id) {
+        if node.peer_map.is_gone(id) {
             return;
         }
         let false_filter = match &message {
@@ -1435,14 +1435,31 @@ impl AskedForFilters {
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_has_hung_up_is_not_accused() {
     let mut test = AskedForFilters::new().await;
+    let filters = [10, 11].map(|height| test.filter(height));
     let (sender, _, hang_up) = test.peers.pop().unwrap();
-    hang_up.send(()).unwrap();
-    tokio::task::yield_now().await;
-    test.node.peer_map.clean();
-    test.node.rescan(Some(3));
-    let filter = test.filter(10);
-    test.node.handle_filter(sender, filter).await;
-    assert!(!test.accused());
+    // Another one is there to take its place
+    let _spare = test.node.peer_map.connect_simulated(ServiceFlags::NONE);
+    let messages = test.node.peer_map.simulated_messages();
+    tokio::spawn(test.node.run());
+    test.client.requester.rescan_from(3).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut hang_up = Some(hang_up);
+    for filter in filters {
+        let message = PeerMessage::Filter(filter);
+        let message = PeerThreadMessage {
+            nonce: sender,
+            message,
+        };
+        if let Some(hang_up) = hang_up.take() {
+            hang_up.send(()).unwrap();
+        }
+        messages.send(message).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while let Ok(warning) = test.client.warn_rx.try_recv() {
+        assert!(!matches!(warning, Warning::PeerMisbehaved(_)), "{warning}");
+    }
+    assert!(test.client.requester.is_running());
 }
 
 // The rest of a batch from before a look back is passed over, but it still must not differ from what was agreed.
