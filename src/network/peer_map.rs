@@ -59,10 +59,19 @@ fn deliver(
     }
 }
 
+#[cfg(test)]
+mod simulated;
+#[cfg(test)]
+pub(crate) use simulated::seed_random;
+#[cfg(test)]
+use simulated::{random, Peers};
+
+#[cfg(not(test))]
 fn random() -> StdRng {
     StdRng::from_entropy()
 }
 
+#[cfg(not(test))]
 type Peers = std::collections::HashMap<PeerId, ManagedPeer>;
 
 // Preferred peers to connect to based on the user configuration

@@ -77,6 +77,7 @@ const W_NEW: usize = 8;
 const MAX_TRIED_FAILURES: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(PartialOrd, Ord))]
 pub(crate) struct PeerId(pub(crate) u32);
 
 impl PeerId {

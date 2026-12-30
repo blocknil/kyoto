@@ -862,3 +862,6 @@ fn has_newest(chain: &Chain, peer: &ManagedPeer) -> bool {
         .is_some();
     !chain_is_known || shown_height(chain, peer) >= chain.header_chain.height()
 }
+
+#[cfg(test)]
+mod simulation;
