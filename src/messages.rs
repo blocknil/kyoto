@@ -228,6 +228,12 @@ pub enum Misbehavior {
     ConflictingFilterHeaders,
     /// The peer sent compact filter headers that failed validation.
     InvalidFilterHeaders,
+    /// The peer sent compact filter headers that differ from the ones provided with
+    /// [`Builder::known_filter_headers`](crate::Builder::known_filter_headers).
+    KnownFilterHeaderMismatch {
+        /// The first height that was found to differ.
+        height: u32,
+    },
     /// The peer sent a compact block filter that failed validation.
     InvalidFilter,
     /// The peer sent a block whose header the node does not know.
@@ -246,6 +252,10 @@ impl core::fmt::Display for Misbehavior {
                 write!(f, "compact filter headers conflict with another peer")
             }
             Misbehavior::InvalidFilterHeaders => write!(f, "invalid compact filter headers"),
+            Misbehavior::KnownFilterHeaderMismatch { height } => write!(
+                f,
+                "compact filter header at height {height} is not the known one"
+            ),
             Misbehavior::InvalidFilter => write!(f, "invalid compact block filter"),
             Misbehavior::UnknownBlock => write!(f, "block header is unknown"),
             Misbehavior::InvalidMerkleRoot => {

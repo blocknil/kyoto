@@ -77,6 +77,7 @@ impl Node {
             white_list,
             whitelist_only,
             chain_state,
+            known_filter_headers,
             connection_type,
             peer_timeout_config,
             filter_type,
@@ -117,6 +118,7 @@ impl Node {
         let chain = Chain::new(
             network,
             chain_state,
+            known_filter_headers,
             Arc::clone(&dialog),
             required_peers,
             filter_type,
@@ -392,7 +394,7 @@ impl Node {
                     self.state = NodeState::FiltersSynced;
                     self.headers_only_sync = false;
                     let tip = self.chain.header_chain.height();
-                    self.chain.header_chain.assume_checked_to(tip);
+                    self.chain.assume_checked_to(tip);
                     self.emit_sync_complete();
                 } else if self.chain.is_cf_headers_synced() {
                     self.state = NodeState::FilterHeadersSynced;
@@ -593,6 +595,9 @@ impl Node {
             Err(e) => {
                 let misbehavior = match e {
                     CFHeaderSyncError::UnrequestedStophash => Misbehavior::UnsolicitedMessage,
+                    CFHeaderSyncError::KnownHeaderMismatch(height) => {
+                        Misbehavior::KnownFilterHeaderMismatch { height }
+                    }
                     _ => Misbehavior::InvalidFilterHeaders,
                 };
                 self.dialog
@@ -726,7 +731,7 @@ impl Node {
                 self.headers_only_sync = false;
                 self.chain.clear_filters();
                 if let Some(height) = height_opt {
-                    self.chain.header_chain.assume_checked_to(height);
+                    self.chain.assume_checked_to(height);
                 }
                 if !self.chain.is_cf_headers_synced() {
                     self.state = NodeState::HeadersSynced;
