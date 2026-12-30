@@ -174,6 +174,8 @@ struct Clocks {
     measured: Option<(BlockHash, Instant, Instant)>,
     last_message: Instant,
     last_bytes: Instant,
+    /// The block that shared the line with its batch or, if this peer sends the block, with that of another
+    beside: Option<BlockHash>,
 }
 
 impl Clocks {
@@ -359,6 +361,8 @@ struct Simulation {
         BlockHash,
         oneshot::Receiver<Result<IndexedBlock, FetchBlockError>>,
     )>,
+    /// Blocks that have cost a peer on a weak line, as they were sent beside a batch
+    excused: HashSet<BlockHash>,
     /// The block that was asked for last, and whether that was the first time since all peers were gone
     block_tried: Option<(BlockHash, bool)>,
     /// What the client has: the filter of which block, for each height
@@ -429,6 +433,7 @@ impl Simulation {
             peers: Vec::new(),
             speed,
             wanted_block: None,
+            excused: HashSet::new(),
             block_tried: None,
             filters: BTreeMap::new(),
             had: HashSet::new(),
@@ -525,6 +530,7 @@ impl Simulation {
                     measured: None,
                     last_message: Instant::now(),
                     last_bytes: Instant::now(),
+                    beside: None,
                 },
                 nature,
                 tip,
@@ -677,6 +683,7 @@ impl Simulation {
                         let stop = request.stop_hash;
                         if peer.clocks.measured.is_none_or(|batch| batch.0 != stop) {
                             peer.clocks.measured = Some((stop, now, now));
+                            peer.clocks.beside = None;
                         }
                         peer.clocks.batches.push_back(Batch {
                             stop,
@@ -712,6 +719,7 @@ impl Simulation {
                         }
                         let again = self.block_tried.is_some_and(|(tried, _)| tried == hash);
                         self.block_tried = Some((hash, !again));
+                        peer.clocks.beside = None;
                         peer.clocks.asked(Kind::Block(hash));
                         // Also a block that it has shown and that is not on its chain anymore
                         if has(hash) || shown(hash) {
@@ -1198,6 +1206,34 @@ impl Simulation {
         Ok(())
     }
 
+    // A block and a batch of filters that share the line now
+    fn note_overlap(&mut self) {
+        let block = |peer: &SimulatedPeer| {
+            let mut answers = peer.clocks.answers.iter();
+            answers.find_map(|(kind, _)| match kind {
+                Kind::Block(hash) => Some(*hash),
+                _ => None,
+            })
+        };
+        let sends = |peer: &&mut SimulatedPeer| !peer.line.is_empty();
+        let hash = self
+            .peers
+            .iter_mut()
+            .filter(sends)
+            .find_map(|peer| block(peer));
+        let batch = self
+            .peers
+            .iter()
+            .any(|p| p.clocks.measured.is_some() && !p.line.is_empty());
+        if let Some(hash) = hash.filter(|_| batch) {
+            for peer in &mut self.peers {
+                if peer.clocks.measured.is_some() || block(peer) == Some(hash) {
+                    peer.clocks.beside = Some(hash);
+                }
+            }
+        }
+    }
+
     // One line for all: whoever sends gets the same part of it.
     async fn time_passes(&mut self, next_event: Instant) {
         let now = Instant::now();
@@ -1216,6 +1252,7 @@ impl Simulation {
             step = step.min(next_event.saturating_duration_since(now));
         }
         let step = step.max(Duration::from_millis(1));
+        self.note_overlap();
         for peer in &mut self.peers {
             if let Some(sent) = peer.line.front_mut().filter(|sent| sent.ready <= now) {
                 sent.bytes_left -= rate * step.as_secs_f64();
@@ -1256,11 +1293,12 @@ impl Simulation {
             let late = late.find_map(|(index, peer)| Some((index, peer.clocks.ran_out()?)));
             if let Some((index, what)) = late {
                 let peer = &self.peers[index];
-                // A block of 2 MB beside a batch of filters takes longer than the minute for the batch, and one of
-                // 4 MB longer than its two minutes. Known, and it costs one peer.
-                let both_are_large =
-                    self.speed < 100_000.0 && matches!(what, "a batch" | "a block");
-                if peer.nature == Nature::Honest && !peer.silent && !both_are_large {
+                // On a weak line a block of 2 MB and a batch take longer than the minute for the batch, and one of
+                // 4 MB may take longer than its two minutes. Known, but it may cost one peer for each block only.
+                let weak = self.speed < 100_000.0 && matches!(what, "a batch" | "a block");
+                let beside = peer.clocks.beside.filter(|_| weak && !peer.silent);
+                let excused = beside.is_some_and(|block| self.excused.insert(block));
+                if peer.nature == Nature::Honest && !peer.silent && !excused {
                     let busy = !peer.clocks.batches.is_empty() && what != "a batch";
                     self.breaks(format!(
                         "an honest peer ran out of time for {what}, while it sends filters: {busy}"
