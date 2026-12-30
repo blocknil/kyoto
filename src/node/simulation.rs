@@ -246,7 +246,7 @@ impl Clocks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nature {
     Honest,
-    /// Sends each filter just before its time runs out
+    /// Sends each filter just before its time runs out, and a block byte by byte without an end
     Trickles,
     LastFilterFirst,
     /// Tells of blocks that don't exist
@@ -295,6 +295,7 @@ struct SimulatedPeer {
     has_more: bool,
     answered: bool,
     leaves: Option<Instant>,
+    trickles_block: bool,
     /// For how long it has been free and without our newest block, and since when it is now
     lagged: Duration,
 }
@@ -396,8 +397,8 @@ struct Simulation {
     )>,
     /// Blocks that have cost a peer on a weak line, as they were sent beside a batch
     excused: HashSet<BlockHash>,
-    /// The block that was asked for last, and whether that was the first time since all peers were gone
-    block_tried: Option<(BlockHash, bool)>,
+    /// For how long the filters have waited for a block, since that came, a batch was read, or all peers were gone
+    paused: Duration,
     /// What the client has: the filter of which block, for each height
     filters: BTreeMap<u32, BlockHash>,
     /// All that it has got since the start or the last look back, or doesn't want. If a block comes back after a
@@ -473,7 +474,7 @@ impl Simulation {
             speed,
             wanted_block: None,
             excused: HashSet::new(),
-            block_tried: None,
+            paused: Duration::ZERO,
             filters: BTreeMap::new(),
             had: HashSet::new(),
             start: 0,
@@ -589,6 +590,7 @@ impl Simulation {
                 has_more: false,
                 answered: false,
                 leaves: None,
+                trickles_block: false,
                 lagged: Duration::ZERO,
             };
             peer.clocks.asked(Kind::Version);
@@ -619,7 +621,7 @@ impl Simulation {
     }
 
     // The requests that the node has sent
-    fn receive(&mut self) -> Result<(), String> {
+    fn receive(&mut self, block_is_alone: bool) -> Result<(), String> {
         self.read_warnings();
         // Without those that were just told to go
         let peers = self.peers.iter();
@@ -723,10 +725,8 @@ impl Simulation {
                             broken = Some("filters while others are on their way");
                         } else if !self.all_agreed {
                             broken = Some("filters before all filter headers are agreed on");
-                        } else if matches!(self.block_tried, Some((hash, true))
-                            if open.contains(&Kind::Block(hash)))
-                        {
-                            broken = Some("filters beside a block at its first try");
+                        } else if block_is_alone {
+                            broken = Some("filters while a block has the line to itself");
                         }
                         peer.clocks.asked(Kind::Filters);
                         let now = Instant::now();
@@ -770,12 +770,12 @@ impl Simulation {
                         if open.contains(&Kind::Block(hash)) {
                             broken = Some("a block that another peer was asked for");
                         }
-                        let again = self.block_tried.is_some_and(|(tried, _)| tried == hash);
-                        self.block_tried = Some((hash, !again));
                         peer.clocks.beside = None;
                         peer.clocks.asked(Kind::Block(hash));
                         // Also a block that it has shown and that is not on its chain anymore
-                        if has(hash) || shown(hash) {
+                        if peer.nature == Nature::Trickles {
+                            peer.trickles_block = true;
+                        } else if has(hash) || shown(hash) {
                             peer.answer(PeerMessage::Block(world.blocks[&hash].block.clone()));
                         } else {
                             broken = Some("a block it doesn't have");
@@ -840,6 +840,7 @@ impl Simulation {
         let peer = &mut self.peers[index];
         let id = peer.id;
         let honest = peer.nature == Nature::Honest;
+        let mut batch_read = false;
         peer.clocks.last_message = Instant::now();
         let Some(message) = peer.line.pop_front().unwrap().message else {
             peer.clocks.answered(Kind::Ping);
@@ -874,6 +875,7 @@ impl Simulation {
                     if batch.stop == filter.block_hash {
                         peer.clocks.batches.pop_front();
                         what = Some("the last filter".into());
+                        batch_read = !outdated;
                     }
                 }
                 peer.clocks.measured = peer.clocks.measured.and_then(|(stop, asked, _)| {
@@ -889,11 +891,18 @@ impl Simulation {
                     self.breaks("a filter was sent twice for nothing".into());
                 }
             }
-            PeerMessage::Block(block) => peer.clocks.answered(Kind::Block(block.block_hash())),
+            PeerMessage::Block(block) => {
+                peer.clocks.answered(Kind::Block(block.block_hash()));
+                what = Some("the block".into());
+                self.paused = Duration::ZERO;
+            }
             PeerMessage::FeeFilter(_) => (),
         }
         if let Some(what) = what {
             self.note(format!("{id} sent {what}"));
+        }
+        if batch_read && !self.block_is_alone() {
+            self.paused = Duration::ZERO;
         }
         self.handle(id, honest, message).await;
         Ok(())
@@ -1177,6 +1186,21 @@ impl Simulation {
         self.note(format!("the queue is full: {}", until.is_some()));
     }
 
+    fn block_is_alone(&mut self) -> bool {
+        let peers = &mut self.node.peer_map;
+        peers.is_asked(|open| matches!(open, Question::Block(_, true)))
+    }
+
+    // However many blocks never come, the filters wait two minutes at most before a batch is read.
+    fn check_pause(&mut self, step: Duration) {
+        if self.block_is_alone() && self.node.chain.is_agreed_filter_missing() {
+            self.paused += step;
+        }
+        if self.paused > BLOCK_TIME + Duration::from_secs(1) {
+            self.breaks("the filters wait too long for a block".into());
+        }
+    }
+
     // Liars can only agree if there is no other peer: all that agree have to be connected at the same time.
     fn check_agreement(&mut self) {
         let chain = &self.node.chain.header_chain;
@@ -1332,7 +1356,15 @@ impl Simulation {
             }
         }
         tokio::time::advance(step).await;
+        for peer in self
+            .peers
+            .iter_mut()
+            .filter(|p| p.trickles_block && !p.silent)
+        {
+            peer.clocks.last_bytes = Instant::now();
+        }
         self.check_lagging(step);
+        self.check_pause(step);
     }
 
     async fn run(&mut self, mut events: usize) -> Result<(), String> {
@@ -1346,8 +1378,10 @@ impl Simulation {
             self.node.advance_state(&mut self.last_block);
             self.node.replace_lagging_peer();
             if self.node.peer_map.greeted().next().is_none() {
-                self.block_tried = None;
+                self.paused = Duration::ZERO;
             }
+            // Before anybody is asked now
+            let block_is_alone = self.block_is_alone();
             self.node.ask_peers();
             if self.fooled {
                 return Ok(());
@@ -1359,7 +1393,7 @@ impl Simulation {
                 continue;
             }
             self.read_events()?;
-            self.receive()?;
+            self.receive(block_is_alone)?;
             self.check()?;
             if self.calm {
                 let read = self.synced_to == Some(self.world.best());
@@ -1377,7 +1411,10 @@ impl Simulation {
                 // On a weak line a block of 2 MB and a batch take longer than the minute for the batch, and one of
                 // 4 MB may take longer than its two minutes. Known, but it may cost one peer for each block only.
                 let weak = self.speed < 100_000.0 && matches!(what, "a batch" | "a block");
-                let beside = peer.clocks.beside.filter(|_| weak && !peer.silent);
+                let beside = peer
+                    .clocks
+                    .beside
+                    .filter(|_| weak && !peer.silent && !peer.trickles_block);
                 let excused = beside.is_some_and(|block| self.excused.insert(block));
                 if peer.nature == Nature::Honest && !peer.silent && !excused {
                     let busy = !peer.clocks.batches.is_empty() && what != "a batch";
@@ -1441,13 +1478,18 @@ async fn random_events() {
     let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
     if let Some(seed) = number("SEED") {
         let (broken, log) = simulate(seed).await;
-        assert!(broken.is_empty(), "{}\n{broken:#?}", log.join("\n"));
+        println!("{}", log.join("\n"));
+        assert!(broken.is_empty(), "{broken:#?}");
         return;
     }
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    // The last ones have a block of 4 MB on a weak line, which took one peer after the other
+    let some = (0..50).chain([79, 110, 218, 1_320, 2_179]).collect();
     let first = number("FIRST").unwrap_or(0);
-    let seeds = number("SEEDS").unwrap_or(50);
-    for seed in first..first + seeds {
+    let range = |seeds| (first..first + seeds).collect();
+    let tried: Vec<u64> = number("SEEDS").map_or(some, range);
+    let seeds = tried.len();
+    for seed in tried {
         for rule in simulate(seed).await.0 {
             all.entry(rule).or_default().push(seed);
         }
@@ -1637,9 +1679,10 @@ async fn a_false_filter_of_an_outdated_batch_is_punished() {
     assert!(test.accused());
 }
 
-// A block has the line to itself. If it costs a peer, it is asked for beside the filters, but not if all are gone.
+// A block has the line to itself. If it costs a peer, it is asked for beside the filters, and has the line again once
+// a batch was read, or if all peers are gone.
 #[tokio::test(start_paused = true)]
-async fn a_block_has_the_line_to_itself_once() {
+async fn a_block_has_the_line_to_itself_in_turns() {
     let mut test = AskedForFilters::new().await;
     let services = ServiceFlags::COMPACT_FILTERS;
     let newest = test.world.header(test.world.best());
@@ -1661,8 +1704,24 @@ async fn a_block_has_the_line_to_itself_once() {
     let index = test.peers.iter().position(|peer| peer.0 == first).unwrap();
     test.peers.remove(index).2.send(()).unwrap();
     tokio::task::yield_now().await;
-    let (_, alone) = asked(&mut test).unwrap();
+    let (second, alone) = asked(&mut test).unwrap();
     assert!(!alone);
+    // However fast that one fails, filters come first
+    test.node.block_asked = None;
+    for filters_read in [false, true] {
+        let peer = test.node.peer_map.greeted_peer(second).unwrap();
+        peer.answered(|_| true);
+        test.node.block_asked = test.node.block_asked.or(Some((newest.block_hash(), false)));
+        if filters_read {
+            let sender = test.peers.last().unwrap().0;
+            for height in 0..=20 {
+                let filter = test.filter(height);
+                test.node.handle_filter(sender, filter).await;
+            }
+        }
+        let (_, alone) = asked(&mut test).unwrap();
+        assert_eq!(alone, filters_read);
+    }
     for (_, _, hang_up) in test.peers.drain(..) {
         hang_up.send(()).unwrap();
     }
@@ -1732,7 +1791,7 @@ async fn a_single_peer_sends_the_filters_first() {
         node.peer_map
             .is_asked(|open| matches!(open, Question::Block(..)))
     };
-    test.node.block_asked = Some(hash);
+    test.node.block_asked = Some((hash, false));
     assert!(!asked(&mut test.node));
     let bytes = &test.node.dialog.pending_event_bytes;
     bytes.fetch_add(1 << 40, Ordering::Relaxed);

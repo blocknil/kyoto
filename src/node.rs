@@ -62,8 +62,8 @@ pub struct Node {
     client_rx: UnboundedReceiver<ClientMessage>,
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
-    // The block that was asked for last
-    block_asked: Option<BlockHash>,
+    // The block that was asked for last, and whether a batch of filters was read since it had the line to itself
+    block_asked: Option<(BlockHash, bool)>,
     // All filter headers were agreed on, and the filters are being downloaded since
     filters_begun: bool,
 }
@@ -420,7 +420,7 @@ impl Node {
         // A single peer can't send filters beside a block. If it has cost one already, they go first, unless the
         // client takes no more of them: it may be waiting for the block.
         if self.required_peers == 1
-            && self.block_asked == Some(hash)
+            && self.block_asked.is_some_and(|(asked, _)| asked == hash)
             && self.state != NodeState::FiltersSynced
             && self.dialog.can_fit_filter_batch()
         {
@@ -436,11 +436,13 @@ impl Node {
         }
         let has_block = |_, peer: &ManagedPeer| Some(shown_height(chain, peer)) >= height;
         if let Some(id) = self.peer_map.random_free(has_block) {
-            // It has the line to itself, unless it has cost a peer already
-            let is_new = self.block_asked.replace(hash) != Some(hash);
+            // It has the line to itself. If it has cost a peer then, the filters go on beside it, and it has the
+            // line again once a batch was read: on a weak line a large block takes too long beside them.
+            let may_pause = |(asked, filters_read)| asked != hash || filters_read;
+            let alone = self.block_asked.is_none_or(may_pause);
+            self.block_asked = Some((hash, false));
             let message = MainThreadMessage::GetBlock(hash, block_type);
-            self.peer_map
-                .ask(id, Question::Block(hash, is_new), message);
+            self.peer_map.ask(id, Question::Block(hash, alone), message);
         }
     }
 
@@ -734,17 +736,23 @@ impl Node {
         peer_id: PeerId,
         filter: CFilter,
     ) -> Option<MainThreadMessage> {
-        let mut question = None;
+        let (mut question, mut ended) = (None, None);
         if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
             question = peer.question();
             // The last one ends the batch, needed or not
-            peer.answered(
+            ended = peer.answered(
                 |q| matches!(q, Question::Filters(stop, _) if *stop == filter.block_hash),
             );
         }
         let outdated = matches!(question, Some(Question::Filters(_, false)));
         match self.chain.sync_filter(filter) {
-            Ok(_) => None,
+            Ok(_) => {
+                let alone = |open| matches!(open, Question::Block(_, true));
+                if let Some((_, filters_read)) = &mut self.block_asked {
+                    *filters_read |= ended.is_some() && !self.peer_map.is_asked(alone);
+                }
+                None
+            }
             // The rest of a batch from before the client looked back, unless it is false
             Err(e) if outdated && !matches!(e, CFilterSyncError::MisalignedFilterHash) => None,
             Err(e) => {
