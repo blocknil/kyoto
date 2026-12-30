@@ -185,8 +185,10 @@ async fn a_peer_that_lags_behind_is_not_asked() {
             ..Default::default()
         },
     );
-    let nodes = [&agrees, &agrees_late, &agrees_and_leaves, &lags];
-    let mut client = start(builder(&nodes, 1), &chain);
+    // The one that has left doesn't count, so another one has to agree in the end
+    let spare = FakeNode::start(&chain, Behavior::default());
+    let nodes = [&agrees, &agrees_late, &agrees_and_leaves, &lags, &spare];
+    let mut client = start(builder(&nodes, 2), &chain);
     let result = synced(&mut client, chain.headers[100].block_hash()).await;
     assert_eq!(result.filters, everything(100));
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -762,6 +764,68 @@ async fn another_peer_that_agreed_goes_on_at_once() {
         "{:?}",
         hung_up.elapsed()
     );
+}
+
+/// Whether these nodes, of which three are connected at a time, make the client take a filter that is not the one
+/// of `chain`.
+async fn is_fooled(nodes: &[&FakeNode], chain: &FakeChain) -> bool {
+    let mut client = start(builder(nodes, nodes.len() as u8 - 3), chain);
+    let mut filters = Vec::new();
+    while filters.len() <= 300 {
+        let event = tokio::time::timeout(Duration::from_secs(60), client.event_rx.recv());
+        if let Event::IndexedFilter(filter) = event.await.unwrap().expect("the node ended") {
+            filters.push(filter.into_contents());
+        }
+    }
+    filters != chain.filters
+}
+
+// Three liars, of which never more than two are connected at once, beside an honest peer that has told the truth.
+#[tokio::test]
+async fn unasked_filter_headers_dont_count() {
+    let chain = FakeChain::new(300);
+    let mut lie = chain.clone();
+    lie.filters[250] = vec![0];
+    let turns = |leaves_after| Behavior {
+        truth_first: Some(Arc::new(chain.clone())),
+        leaves_after,
+        ..slow()
+    };
+    let unasked = Behavior {
+        votes_unasked: true,
+        ..slow()
+    };
+    let leaves = Duration::from_millis(100);
+    let first = [turns(Some(leaves)), turns(None)].map(|b| FakeNode::start(&lie, b));
+    let last = FakeNode::start(&lie, unasked);
+    let honest = [(); 5].map(|_| FakeNode::start(&chain, slow()));
+    let [a, b] = &first;
+    let nodes = [a, b, &honest[0], &last].into_iter();
+    let nodes: Vec<_> = nodes.chain(&honest[1..]).collect();
+    assert!(!is_fooled(&nodes, &chain).await);
+}
+
+// The same, but one of them agrees and leaves, while the honest peer is slow to answer.
+#[tokio::test]
+async fn peers_that_have_left_dont_agree() {
+    let chain = FakeChain::new(300);
+    let mut lie = chain.clone();
+    lie.filters[250] = vec![0];
+    let leaves = Behavior {
+        hang_up_after_filter_headers: true,
+        ..Default::default()
+    };
+    let late = Behavior {
+        filter_headers_delay: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let liars = [leaves, Behavior::default(), Behavior::default()];
+    let liars = liars.map(|behavior| FakeNode::start(&lie, behavior));
+    let late = FakeNode::start(&chain, late);
+    let honest = [(); 4].map(|_| FakeNode::start(&chain, Behavior::default()));
+    let [a, b, c] = &liars;
+    let nodes: Vec<_> = [a, b, &late, c].into_iter().chain(&honest).collect();
+    assert!(!is_fooled(&nodes, &chain).await);
 }
 
 // The first peer is on a branch that has lost. It can't agree with the others, so another one takes its place.

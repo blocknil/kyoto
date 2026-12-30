@@ -330,6 +330,14 @@ impl Chain {
         request.is_some_and(|request| asked == (request.start_height, request.stop_hash))
     }
 
+    // Only the answers of these peers to the latest request still count. What was agreed on before stays.
+    pub(crate) fn forget_votes_of_others(&mut self, connected: &[PeerId]) {
+        self.request_state.pending_batch.take_if(|(peers, _)| {
+            peers.retain(|peer| connected.contains(peer));
+            peers.is_empty()
+        });
+    }
+
     // Has this peer answered the latest request, while others have not
     pub(crate) fn has_answered(&self, peer_id: PeerId) -> bool {
         let pending = self.request_state.pending_batch.as_ref();

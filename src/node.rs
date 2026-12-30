@@ -693,11 +693,15 @@ impl Node {
         let question = peer.and_then(|peer| {
             peer.answered(|q| matches!(q, Question::FilterHeaders(_, stop) if *stop == stop_hash))
         });
-        // Something else is needed by now
-        if matches!(question, Some(Question::FilterHeaders(start, stop)) if !self.chain.is_cf_header_request((start, stop)))
+        // Nobody asked for it, or something else is needed by now
+        if !matches!(question, Some(Question::FilterHeaders(start, stop)) if self.chain.is_cf_header_request((start, stop)))
         {
             return None;
         }
+        // All that agree have to be connected at the same time, or a few peers that come and go could outvote the
+        // honest ones
+        let connected: Vec<_> = self.peer_map.greeted().map(|(id, _)| id).collect();
+        self.chain.forget_votes_of_others(&connected);
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
             Ok(CFHeaderChanges::Conflict) => {
                 self.dialog.send_warning(Warning::PeerMisbehaved(

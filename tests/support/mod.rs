@@ -126,6 +126,12 @@ pub struct Behavior {
     pub silent_after: Option<usize>,
     /// Sends another filter than its own for the block at this height.
     pub wrong_filter: Option<u32>,
+    /// Answers a request for filter headers from this chain, and a moment later once more from its own, unasked.
+    pub truth_first: Option<Arc<FakeChain>>,
+    /// Hangs up this long after that.
+    pub leaves_after: Option<Duration>,
+    /// Sends all its filter headers unasked, after each answer to a request for block headers.
+    pub votes_unasked: bool,
     /// Hangs up once it has sent its filter headers.
     pub hang_up_after_filter_headers: bool,
     /// Sends the filter of the block at this height unasked, after each answer to a request for filter headers
@@ -333,6 +339,9 @@ impl FakeNode {
                     }
                     self.shows(&chain, headers.last());
                     send(&stream, NetworkMessage::Headers(headers));
+                    if behavior.votes_unasked {
+                        send(&stream, filter_headers(&chain, 0, chain.height()));
+                    }
                     true
                 }
                 NetworkMessage::GetCFHeaders(request) => {
@@ -366,17 +375,23 @@ impl FakeNode {
         }
         let Some(stop) = stop else { return false };
         thread::sleep(behavior.filter_headers_delay);
-        let previous = start
-            .checked_sub(1)
-            .map(|before| chain.filter_headers()[before as usize]);
-        let answer = CFHeaders {
-            filter_type: 0,
-            stop_hash: request.stop_hash,
-            previous_filter_header: previous.unwrap_or(FilterHeader::all_zeros()),
-            filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
-        };
+        if let Some(truth) = &behavior.truth_first {
+            send(stream, filter_headers(truth, start, stop));
+            let (stream, own) = (stream.try_clone().unwrap(), chain.clone());
+            let leaves_after = behavior.leaves_after;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(400));
+                send(&stream, filter_headers(&own, start, stop));
+                if let Some(after) = leaves_after {
+                    thread::sleep(after);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            return true;
+        }
+        let answer = filter_headers(chain, start, stop);
         for _ in 0..=behavior.filter_headers_again {
-            send(stream, NetworkMessage::CFHeaders(answer.clone()));
+            send(stream, answer.clone());
         }
         if let Some(height) = behavior.unasked_filter.filter(|_| start > 0) {
             send_filter(stream, chain, height);
@@ -451,6 +466,18 @@ fn version(height: u32) -> VersionMessage {
         start_height: height as i32,
         relay: false,
     }
+}
+
+fn filter_headers(chain: &FakeChain, start: u32, stop: u32) -> NetworkMessage {
+    let previous = start
+        .checked_sub(1)
+        .map(|before| chain.filter_headers()[before as usize]);
+    NetworkMessage::CFHeaders(CFHeaders {
+        filter_type: 0,
+        stop_hash: chain.headers[stop as usize].block_hash(),
+        previous_filter_header: previous.unwrap_or(FilterHeader::all_zeros()),
+        filter_hashes: (start..=stop).map(|h| chain.filter_hash(h)).collect(),
+    })
 }
 
 /// A builder for these nodes, all of which must agree but for the `spare` ones. They are dialed in order.

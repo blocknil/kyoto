@@ -15,7 +15,10 @@ use bitcoin::{
     constants::genesis_block,
     hashes::Hash,
     key::rand::{rngs::StdRng, Rng, SeedableRng},
-    p2p::{address::Address, message_filter::CFHeaders},
+    p2p::{
+        address::Address,
+        message_filter::{CFHeaders, GetCFHeaders},
+    },
     transaction::Version,
     FilterHash, FilterHeader, Transaction,
 };
@@ -133,6 +136,33 @@ impl World {
         tip
     }
 
+    /// What liars say that the filter of this block is
+    fn lie(&self, hash: BlockHash) -> Vec<u8> {
+        let mut filter = self.blocks[&hash].filter.clone();
+        filter[0] ^= 1;
+        filter
+    }
+
+    /// False for the last block only
+    fn false_filter_headers(&self, request: &GetCFHeaders) -> CFHeaders {
+        let mut answer = self.filter_headers(request);
+        *answer.filter_hashes.last_mut().unwrap() = FilterHash::hash(&self.lie(request.stop_hash));
+        answer
+    }
+
+    fn filter_headers(&self, request: &GetCFHeaders) -> CFHeaders {
+        let blocks = self.range(request.start_height, request.stop_hash);
+        let before = self.blocks[&blocks[0]].parent;
+        let before = before.map(|hash| self.blocks[&hash].filter_header);
+        let filters = blocks.iter().map(|hash| &self.blocks[hash].filter);
+        CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: before.unwrap_or(FilterHeader::all_zeros()),
+            filter_hashes: filters.map(|filter| FilterHash::hash(filter)).collect(),
+        }
+    }
+
     /// The hashes from `first` to the block `last`.
     fn range(&self, first: u32, last: BlockHash) -> Vec<BlockHash> {
         let mut hash = last;
@@ -231,6 +261,8 @@ enum Nature {
     KeepsQuiet,
     /// Doesn't offer filters
     NoFilters,
+    /// Agrees with others of its kind on a false filter, also unasked, and may leave right after
+    Liar,
 }
 
 struct Sent {
@@ -262,6 +294,7 @@ struct SimulatedPeer {
     /// Its last answer had 2,000 new headers
     has_more: bool,
     answered: bool,
+    leaves: Option<Instant>,
     /// For how long it has been free and without our newest block, and since when it is now
     lagged: Duration,
 }
@@ -392,6 +425,12 @@ struct Simulation {
     /// Messages of peers that are gone, as these may still be waiting then
     late: VecDeque<(PeerId, bool, PeerMessage)>,
     newest: BlockHash,
+    /// Whether most peers are liars, the latest request for filter headers, and the blocks they have lied about
+    liars: bool,
+    latest_request: Option<GetCFHeaders>,
+    lied: HashSet<BlockHash>,
+    /// Three liars were connected at the same time, against which there is no protection
+    fooled: bool,
     /// Broken rules after which it goes on
     broken: BTreeSet<String>,
     log: Vec<String>,
@@ -455,6 +494,10 @@ impl Simulation {
             agreed_to: None,
             late: VecDeque::new(),
             newest: genesis_block(Network::Regtest).block_hash(),
+            liars: seed % 10 == 5,
+            latest_request: None,
+            lied: HashSet::new(),
+            fooled: false,
             broken: BTreeSet::new(),
             started: now,
         }
@@ -514,6 +557,8 @@ impl Simulation {
                 _ => Nature::Honest,
             };
             let nature = if self.calm { Nature::Honest } else { nature };
+            let lies = self.liars && !self.calm && self.random.gen_bool(0.6);
+            let nature = if lies { Nature::Liar } else { nature };
             let slow = !self.calm && self.random.gen_bool(0.3);
             let answer_delay = Duration::from_millis(if slow {
                 self.random.gen_range(1_000..8_000)
@@ -543,6 +588,7 @@ impl Simulation {
                 silent: false,
                 has_more: false,
                 answered: false,
+                leaves: None,
                 lagged: Duration::ZERO,
             };
             peer.clocks.asked(Kind::Version);
@@ -631,6 +677,12 @@ impl Simulation {
                         } else {
                             peer.answer(PeerMessage::Headers(headers));
                         }
+                        if let (Nature::Liar, Some(latest)) = (peer.nature, &self.latest_request) {
+                            peer.answer(PeerMessage::FilterHeaders(
+                                world.false_filter_headers(latest),
+                            ));
+                            self.lied.insert(latest.stop_hash);
+                        }
                         if peer.nature == Nature::InventsBlocks {
                             let invented = BlockHash::from_byte_array(self.random.gen());
                             peer.answer(PeerMessage::NewBlocks(vec![invented]));
@@ -648,20 +700,18 @@ impl Simulation {
                             broken = Some("the same filter headers from a peer again");
                         }
                         peer.clocks.asked(Kind::FilterHeaders(request.stop_hash));
-                        let range = world.range(request.start_height, request.stop_hash);
-                        let before = world.blocks[&range[0]].parent;
-                        let before = before.map(|hash| world.blocks[&hash].filter_header);
-                        let filters = range.iter().map(|hash| &world.blocks[hash].filter);
-                        let mut hashes: Vec<_> = filters.map(|f| FilterHash::hash(f)).collect();
+                        let mut answer = world.filter_headers(&request);
                         if peer.nature == Nature::FalseFilterHeaders {
-                            *hashes.last_mut().unwrap() = FilterHash::all_zeros();
+                            *answer.filter_hashes.last_mut().unwrap() = FilterHash::all_zeros();
                         }
-                        peer.answer(PeerMessage::FilterHeaders(CFHeaders {
-                            filter_type: 0,
-                            stop_hash: request.stop_hash,
-                            previous_filter_header: before.unwrap_or(FilterHeader::all_zeros()),
-                            filter_hashes: hashes,
-                        }));
+                        if peer.nature == Nature::Liar {
+                            answer = world.false_filter_headers(&request);
+                            self.lied.insert(request.stop_hash);
+                            let after = Duration::from_millis(self.random.gen_range(1..20_000));
+                            peer.leaves = Some(Instant::now() + after);
+                        }
+                        peer.answer(PeerMessage::FilterHeaders(answer));
+                        self.latest_request = Some(request.clone());
                         let stop = world.height(request.stop_hash);
                         format!("filter headers {} to {stop}", request.start_height)
                     }
@@ -696,6 +746,9 @@ impl Simulation {
                         let false_one = range.len() / 2;
                         for (n, hash) in range.into_iter().enumerate() {
                             let mut filter = world.blocks[&hash].filter.clone();
+                            if peer.nature == Nature::Liar && self.lied.contains(&hash) {
+                                filter = world.lie(hash);
+                            }
                             if peer.nature == Nature::FalseFilter && n == false_one {
                                 filter[0] ^= 1;
                             }
@@ -892,6 +945,7 @@ impl Simulation {
         if let Some(response) = response {
             self.node.peer_map.send_message(id, response);
         }
+        self.check_agreement();
         let before = self.warnings.len();
         self.read_warnings();
         let accuses = |warning: &&Warning| {
@@ -1123,6 +1177,24 @@ impl Simulation {
         self.note(format!("the queue is full: {}", until.is_some()));
     }
 
+    // Liars can only agree if there is no other peer: all that agree have to be connected at the same time.
+    fn check_agreement(&mut self) {
+        let chain = &self.node.chain.header_chain;
+        let mut lied = self.lied.iter();
+        let agreed = |hash: &BlockHash| {
+            chain.filter_hash(*hash) == Some(FilterHash::hash(&self.world.lie(*hash)))
+        };
+        if self.fooled || !lied.any(agreed) {
+            return;
+        }
+        self.fooled = true;
+        let is_there = |peer: &SimulatedPeer| peer.answered && !self.node.peer_map.is_gone(peer.id);
+        let mut others = self.peers.iter().filter(|peer| peer.nature != Nature::Liar);
+        if others.any(is_there) {
+            self.breaks("a lie is agreed on while another peer is connected".into());
+        }
+    }
+
     // A clock that ends in replacing a lagging peer has to end indeed.
     fn check_lagging(&mut self, step: Duration) {
         let chain = &self.node.chain.header_chain;
@@ -1277,6 +1349,15 @@ impl Simulation {
                 self.block_tried = None;
             }
             self.node.ask_peers();
+            if self.fooled {
+                return Ok(());
+            }
+            let now = Instant::now();
+            let leaves = |peer: &SimulatedPeer| peer.leaves.is_some_and(|at| at <= now);
+            if let Some(index) = self.peers.iter().position(leaves) {
+                self.hang_up(index, "hangs up");
+                continue;
+            }
             self.read_events()?;
             self.receive()?;
             self.check()?;
@@ -1473,17 +1554,7 @@ impl AskedForFilters {
                             self.node.handle_headers(*id, Vec::new()).await;
                         }
                         MainThreadMessage::GetFilterHeaders(request) => {
-                            let world = &self.world;
-                            let blocks = world.range(request.start_height, request.stop_hash);
-                            let before = world.blocks[&blocks[0]].parent;
-                            let before = before.map(|hash| world.blocks[&hash].filter_header);
-                            let filters = blocks.iter().map(|hash| &world.blocks[hash].filter);
-                            let answer = CFHeaders {
-                                filter_type: 0,
-                                stop_hash: request.stop_hash,
-                                previous_filter_header: before.unwrap_or(FilterHeader::all_zeros()),
-                                filter_hashes: filters.map(|f| FilterHash::hash(f)).collect(),
-                            };
+                            let answer = self.world.filter_headers(&request);
                             self.node.handle_cf_headers(*id, answer).await;
                         }
                         MainThreadMessage::GetFilters(_) => return Some(*id),
@@ -1601,6 +1672,49 @@ async fn a_block_has_the_line_to_itself_once() {
     test.node.peer_map.set_services(connection.0, services);
     test.node.handle_headers(connection.0, vec![newest]).await;
     assert_eq!(asked(&mut test), Some((connection.0, true)));
+}
+
+// Three peers have to agree at the same time. Only answers to our requests count, and only while the peer is there.
+#[tokio::test(start_paused = true)]
+async fn who_agrees_on_filter_headers() {
+    let mut test = AskedForFilters::new().await;
+    let [first, second, sender] = [0, 1, 2].map(|n| test.peers[n].0);
+    test.node.rescan(Some(3));
+    test.node.ask_peers();
+    let request = test.node.chain.next_cf_header_message();
+    let answer = test.world.filter_headers(&request);
+    // It is busy with filters, and hasn't been asked
+    test.node.handle_cf_headers(sender, answer.clone()).await;
+    assert!(!test.node.chain.has_answered(sender));
+    for id in [first, second] {
+        test.node.handle_cf_headers(id, answer.clone()).await;
+        assert!(test.node.chain.has_answered(id));
+    }
+    // One leaves, and another one takes its place
+    test.peers.remove(0).2.send(()).unwrap();
+    tokio::task::yield_now().await;
+    let mut join = Vec::new();
+    for agreed in [false, true] {
+        let services = ServiceFlags::COMPACT_FILTERS;
+        let connection = test.node.peer_map.connect_simulated(services);
+        test.node.peer_map.set_services(connection.0, services);
+        let newest = test.world.header(test.world.best());
+        test.node.handle_headers(connection.0, vec![newest]).await;
+        test.node.ask_peers();
+        let id = connection.0;
+        test.node.handle_cf_headers(id, answer.clone()).await;
+        assert_eq!(test.node.chain.is_cf_headers_synced(), agreed);
+        // The one that stays doesn't have to answer again
+        assert_eq!(test.node.chain.has_answered(second), !agreed);
+        join.push(connection);
+    }
+    // What was agreed on stays, whoever leaves then
+    test.peers.remove(0).2.send(()).unwrap();
+    tokio::task::yield_now().await;
+    test.node.advance_state(&mut test.last_block);
+    test.node.ask_peers();
+    assert!(test.node.chain.is_cf_headers_synced());
+    assert!(!test.accused());
 }
 
 // With a single peer, a block that has cost one waits for the filters, but not if the client takes no more.
