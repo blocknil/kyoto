@@ -160,7 +160,7 @@ enum Kind {
 
 struct Batch {
     stop: BlockHash,
-    /// Asked before a reorganization, a look-back or the end of a peer: its filters may come twice
+    /// Asked before a look back or the end of a peer: its filters may come twice
     outdated: bool,
 }
 
@@ -568,10 +568,8 @@ impl Simulation {
         let syncs = syncs.map(|peer| peer.id);
         let answers = peers.iter().flat_map(|peer| &peer.clocks.answers);
         let open: Vec<_> = answers.map(|(kind, _)| *kind).collect();
-        let chain = &self.node.chain.header_chain;
-        let batch_is_open = peers.iter().flat_map(|p| &p.clocks.batches).any(|batch| {
-            !batch.outdated && chain.height_of_hash_canonical_only(batch.stop).is_some()
-        });
+        let mut batches = peers.iter().flat_map(|peer| &peer.clocks.batches);
+        let batch_is_open = batches.any(|batch| !batch.outdated);
         let mut index = 0;
         'peers: while index < self.peers.len() {
             while let Ok(request) = self.peers[index].asked.try_recv() {
@@ -803,7 +801,11 @@ impl Simulation {
                     (stop != filter.block_hash).then(|| (stop, asked, Instant::now()))
                 });
                 let height = self.world.height(filter.block_hash);
-                if !outdated && !self.sent.insert(filter.block_hash) {
+                let chain = &self.node.chain.header_chain;
+                let on_chain = chain
+                    .height_of_hash_canonical_only(filter.block_hash)
+                    .is_some();
+                if !outdated && on_chain && !self.sent.insert(filter.block_hash) {
                     self.note(format!("filter {height} from {id} again"));
                     self.breaks("a filter was sent twice for nothing".into());
                 }
@@ -909,7 +911,11 @@ impl Simulation {
                     self.note(format!(
                         "the client knows of the reorganization from {first}"
                     ));
-                    self.may_repeat();
+                    // The batch that is under way goes on, so nothing comes twice
+                    let chain = &self.node.chain.header_chain;
+                    self.sent
+                        .retain(|hash| chain.height_of_hash_canonical_only(*hash).is_some());
+                    self.peers.iter_mut().for_each(|peer| peer.voted.clear());
                 }
                 Event::FiltersSynced(update) => {
                     let tip = update.tip();

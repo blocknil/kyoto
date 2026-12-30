@@ -6,11 +6,7 @@ use bitcoin::{
     p2p::{address::AddrV2, ServiceFlags},
     BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction,
 };
-use rand::{
-    rngs::StdRng,
-    seq::{IteratorRandom, SliceRandom},
-    SeedableRng,
-};
+use rand::{rngs::StdRng, seq::IteratorRandom, SeedableRng};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError, Receiver, Sender},
@@ -63,32 +59,20 @@ fn deliver(
     }
 }
 
+#[cfg(test)]
+mod simulated;
+#[cfg(test)]
+pub(crate) use simulated::seed_random;
+#[cfg(test)]
+use simulated::{random, Peers};
+
 #[cfg(not(test))]
 fn random() -> StdRng {
     StdRng::from_entropy()
 }
 
-// So that a simulation can be repeated
-#[cfg(test)]
-thread_local! {
-    static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn seed_random(seed: u64) {
-    SEED.set(seed);
-}
-
-#[cfg(test)]
-fn random() -> StdRng {
-    SEED.set(SEED.get().wrapping_add(1 << 32));
-    StdRng::seed_from_u64(SEED.get())
-}
-
 #[cfg(not(test))]
 type Peers = std::collections::HashMap<PeerId, ManagedPeer>;
-#[cfg(test)]
-type Peers = std::collections::BTreeMap<PeerId, ManagedPeer>;
 
 // Preferred peers to connect to based on the user configuration
 type Whitelist = Vec<TrustedPeer>;
@@ -100,7 +84,7 @@ pub(crate) enum Question {
     // The first height and the last block
     FilterHeaders(u32, BlockHash),
     Block(BlockHash),
-    // The last block, and whether the filters are still needed since the client looked back
+    // The last block, and whether the client hasn't looked back since
     Filters(BlockHash, bool),
 }
 
@@ -118,10 +102,10 @@ pub(crate) struct ManagedPeer {
     question: Option<(Question, Instant)>,
     // The highest block we know that it has sent in a `headers` or `inv` message
     pub(crate) shown: Option<BlockHash>,
-    // The last block it told of that we didn't know, and whether to ask for it
+    // The last block it told of that we didn't know
     pub(crate) told: Option<BlockHash>,
-    pub(crate) ask_for_told: bool,
-    // When it was last asked for block headers, and which was our newest block then
+    // When it was last asked for block headers, and which was our newest block then. Nothing if it has told of
+    // another block since.
     pub(crate) headers_asked: Option<(Instant, BlockHash)>,
     // Whether it has sent block headers, if only an empty message
     pub(crate) answered: bool,
@@ -145,6 +129,11 @@ impl ManagedPeer {
 
     pub(crate) fn question(&self) -> Option<Question> {
         self.question.map(|(question, _)| question)
+    }
+
+    pub(crate) fn offers_filters(&self) -> bool {
+        let services = self.record.service_flags();
+        services.has(ServiceFlags::COMPACT_FILTERS)
     }
 
     // Until it has sent all its block headers, no other peer is asked for them.
@@ -339,7 +328,6 @@ impl PeerMap {
                 question: None,
                 shown: None,
                 told: None,
-                ask_for_told: false,
                 headers_asked: None,
                 answered: false,
                 has_more: false,
@@ -377,13 +365,6 @@ impl PeerMap {
         self.greeted().find(|(peer, _)| *peer == id).map(|(_, p)| p)
     }
 
-    pub fn without_filters(&mut self) -> Vec<PeerId> {
-        let offers = |peer: &ManagedPeer| peer.record.service_flags();
-        let peers = self.greeted();
-        let peers = peers.filter(|(_, p)| !offers(p).has(ServiceFlags::COMPACT_FILTERS));
-        peers.map(|(id, _)| id).collect()
-    }
-
     pub fn is_asked(&mut self, open: impl Fn(Question) -> bool) -> bool {
         self.greeted()
             .any(|(_, peer)| peer.question().is_some_and(&open))
@@ -406,19 +387,11 @@ impl PeerMap {
         }
     }
 
-    // A random peer without an open question, if possible one that has the newest block
-    pub fn random_free(
-        &mut self,
-        fits: impl Fn(PeerId, &ManagedPeer) -> bool,
-        has_newest: impl Fn(&ManagedPeer) -> bool,
-    ) -> Option<PeerId> {
+    // A random peer without an open question
+    pub fn random_free(&mut self, fits: impl Fn(PeerId, &ManagedPeer) -> bool) -> Option<PeerId> {
         let free = self.greeted().filter(|(_, peer)| peer.question.is_none());
         let free = free.filter(|(id, peer)| fits(*id, peer));
-        let mut free: Vec<_> = free.map(|(id, peer)| (id, has_newest(peer))).collect();
-        if free.iter().any(|(_, newest)| *newest) {
-            free.retain(|(_, newest)| *newest);
-        }
-        free.choose(&mut random()).map(|(id, _)| *id)
+        free.map(|(id, _)| id).choose(&mut random())
     }
 
     // Start to wait anew for the peers that have not shown the newest block
@@ -727,51 +700,6 @@ impl PeerMap {
     }
 }
 
-// For the simulation in `node`, which stands in for the network.
-#[cfg(test)]
-impl PeerMap {
-    // A connection without a network: what the peer is told, and how to end it
-    pub(crate) fn connect_simulated(
-        &mut self,
-        services: ServiceFlags,
-    ) -> (
-        PeerId,
-        Receiver<MainThreadMessage>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        self.current_id.increment();
-        let (main_thread_tx, main_thread_rx) = mpsc::channel(32);
-        let (hang_up, hung_up) = tokio::sync::oneshot::channel::<()>();
-        let address = AddrV2::Ipv4(std::net::Ipv4Addr::LOCALHOST);
-        let peer = ManagedPeer {
-            record: Record::new_configured(address, 18444, services),
-            broadcast_min: FeeRate::BROADCAST_MIN,
-            main_thread_tx,
-            handle: tokio::spawn(async move {
-                let _ = hung_up.await;
-                Ok(())
-            }),
-            greeted: None,
-            question: None,
-            shown: None,
-            told: None,
-            ask_for_told: false,
-            headers_asked: None,
-            answered: false,
-            has_more: false,
-            lags: None,
-            new_block: false,
-        };
-        self.map.insert(self.current_id, peer);
-        (self.current_id, main_thread_rx, hang_up)
-    }
-
-    // Is there a peer that is replaced if it goes on like this
-    pub(crate) fn waits_for_lagging_peer(&mut self) -> bool {
-        self.greeted().any(|(_, peer)| peer.lags.is_some())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -808,7 +736,6 @@ mod tests {
             question: None,
             shown: has_newest.then(BlockHash::all_zeros),
             told: None,
-            ask_for_told: false,
             headers_asked: None,
             answered: true,
             has_more: false,
@@ -890,7 +817,7 @@ mod tests {
         peers.ask(PeerId(4), Question::Headers, MainThreadMessage::Verack);
         let mut chosen = HashSet::new();
         for _ in 0..200 {
-            chosen.extend(peers.random_free(|id, _| id != PeerId(5), |_| true));
+            chosen.extend(peers.random_free(|id, _| id != PeerId(5)));
         }
         assert_eq!(chosen, HashSet::from([1, 2, 3].map(PeerId)));
     }

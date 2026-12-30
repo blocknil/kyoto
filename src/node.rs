@@ -378,26 +378,23 @@ impl Node {
             if peer.question().is_some() {
                 continue;
             }
-            let lags = !has_newest(chain, peer);
-            let headers = peer.has_more
-                || !one_syncs
-                    && peer.headers_asked.is_none_or(|(at, newest)| {
-                        lags && (newest != tip || at.elapsed() >= ASK_LAGGING_PEER_EVERY)
-                    });
             // Filter headers have to be compared, so all peers are asked. As BIP-157 requires, each must have
             // shown the last block of the request or one above it.
             let filter_headers = get_filter_headers.as_ref().filter(|(_, stop_height)| {
                 shown_height(chain, peer) >= *stop_height && !chain.has_answered(id)
             });
-            if headers {
-                peer.headers_asked = Some((Instant::now(), tip));
-                peer.ask_for_told = false;
-                ask.push((id, Question::Headers, get_headers.clone()));
-            } else if let Some((request, _)) = filter_headers {
+            if let Some((request, _)) = filter_headers {
                 let question = Question::FilterHeaders(request.start_height, request.stop_hash);
                 let message = MainThreadMessage::GetFilterHeaders(request.clone());
                 ask.push((id, question, message));
-            } else if !one_syncs && std::mem::take(&mut peer.ask_for_told) {
+                continue;
+            }
+            let ask_again = |(at, newest): (Instant, BlockHash)| {
+                let is_due = newest != tip || at.elapsed() >= ASK_LAGGING_PEER_EVERY;
+                is_due && !has_newest(chain, peer)
+            };
+            if peer.has_more || !one_syncs && peer.headers_asked.is_none_or(ask_again) {
+                peer.headers_asked = Some((Instant::now(), tip));
                 ask.push((id, Question::Headers, get_headers.clone()));
             }
         }
@@ -419,11 +416,8 @@ impl Node {
         if self.peer_map.is_asked(|open| open == question) {
             return;
         }
-        let peer = self.peer_map.random_free(
-            |_, peer| Some(shown_height(chain, peer)) >= height,
-            |peer| has_newest(chain, peer),
-        );
-        if let Some(id) = peer {
+        let has_block = |_, peer: &ManagedPeer| Some(shown_height(chain, peer)) >= height;
+        if let Some(id) = self.peer_map.random_free(has_block) {
             let message = MainThreadMessage::GetBlock(hash, block_type);
             self.peer_map.ask(id, question, message);
         }
@@ -435,7 +429,7 @@ impl Node {
         let chain = &self.chain;
         let on_their_way = self
             .peer_map
-            .is_asked(|open| matches!(open, Question::Block(_)) || is_needed(chain, open));
+            .is_asked(|open| matches!(open, Question::Block(_) | Question::Filters(_, true)));
         if !self.filters_begun
             || on_their_way
             || !chain.is_agreed_filter_missing()
@@ -444,10 +438,7 @@ impl Node {
             return;
         }
         let agreed = chain.agreed_peers();
-        let peer = self
-            .peer_map
-            .random_free(|id, _| agreed.contains(&id), |peer| has_newest(chain, peer));
-        if let Some(id) = peer {
+        if let Some(id) = self.peer_map.random_free(|id, _| agreed.contains(&id)) {
             let request = self.chain.next_filter_message();
             let question = Question::Filters(request.stop_hash, true);
             let message = MainThreadMessage::GetFilters(request);
@@ -464,8 +455,10 @@ impl Node {
         let height = |hash| self.chain.header_chain.height_of_hash(hash);
         if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
             if height(block).is_none() {
-                peer.ask_for_told |= peer.told != Some(block);
-                peer.told = Some(block);
+                // Once for each such block
+                if peer.told.replace(block) != Some(block) {
+                    peer.headers_asked = None;
+                }
             } else if height(block) >= peer.shown.and_then(height) {
                 peer.shown = Some(block);
             }
@@ -476,11 +469,14 @@ impl Node {
     fn replace_lagging_peer(&mut self) {
         let chain = &self.chain;
         if let Some(id) = self.peer_map.lagging(|peer| has_newest(chain, peer)) {
-            self.dialog
-                .send_warning(Warning::ConnectionFailed(ConnectionFailure::Lagging));
-            self.peer_map
-                .send_message(id, MainThreadMessage::Disconnect);
+            self.replace_peer(id, ConnectionFailure::Lagging);
         }
+    }
+
+    fn replace_peer(&mut self, id: PeerId, reason: ConnectionFailure) {
+        self.dialog.send_warning(Warning::ConnectionFailed(reason));
+        self.peer_map
+            .send_message(id, MainThreadMessage::Disconnect);
     }
 
     fn headers_request(&self) -> GetHeadersMessage {
@@ -511,12 +507,10 @@ impl Node {
                     self.state = NodeState::HeadersSynced;
                     self.peer_map.broadcast(MainThreadMessage::SendHeaders);
                     // Those that came later were checked when they greeted
-                    for id in self.peer_map.without_filters() {
-                        self.dialog.send_warning(Warning::ConnectionFailed(
-                            ConnectionFailure::NoCompactFilters,
-                        ));
-                        self.peer_map
-                            .send_message(id, MainThreadMessage::Disconnect);
+                    let peers = self.peer_map.greeted();
+                    let unfit = peers.filter(|(_, peer)| !peer.offers_filters());
+                    for id in unfit.map(|(id, _)| id).collect::<Vec<_>>() {
+                        self.replace_peer(id, ConnectionFailure::NoCompactFilters);
                     }
                 }
             }
@@ -684,15 +678,13 @@ impl Node {
             return None;
         }
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
-            Ok(potential_message) => match potential_message {
-                CFHeaderChanges::AddedToQueue | CFHeaderChanges::Extended => None,
-                CFHeaderChanges::Conflict => {
-                    self.dialog.send_warning(Warning::PeerMisbehaved(
-                        Misbehavior::ConflictingFilterHeaders,
-                    ));
-                    Some(MainThreadMessage::Disconnect)
-                }
-            },
+            Ok(CFHeaderChanges::Conflict) => {
+                self.dialog.send_warning(Warning::PeerMisbehaved(
+                    Misbehavior::ConflictingFilterHeaders,
+                ));
+                Some(MainThreadMessage::Disconnect)
+            }
+            Ok(_) => None,
             Err(e) => {
                 let misbehavior = match e {
                     CFHeaderSyncError::UnrequestedStophash => Misbehavior::UnsolicitedMessage,
@@ -725,12 +717,10 @@ impl Node {
                 |q| matches!(q, Question::Filters(stop, _) if *stop == filter.block_hash),
             );
         }
-        let outdated = question.is_some_and(|question| {
-            matches!(question, Question::Filters(..)) && !is_needed(&self.chain, question)
-        });
+        let outdated = matches!(question, Some(Question::Filters(_, false)));
         match self.chain.sync_filter(filter) {
             Ok(_) => None,
-            // The rest of a batch from before a reorganization or a look back, unless it is false
+            // The rest of a batch from before the client looked back, unless it is false
             Err(e) if outdated && !matches!(e, CFilterSyncError::MisalignedFilterHash) => None,
             Err(e) => {
                 let misbehavior = match e {
@@ -838,12 +828,6 @@ fn has_newest(chain: &Chain, peer: &ManagedPeer) -> bool {
         .header_at_hash(chain.header_chain.tip_hash())
         .is_some();
     !chain_is_known || shown_height(chain, peer) >= chain.header_chain.height()
-}
-
-// Filters are on their way, and neither a look back nor a reorganization has made them useless.
-fn is_needed(chain: &Chain, question: Question) -> bool {
-    matches!(question, Question::Filters(stop, true)
-        if chain.header_chain.height_of_hash_canonical_only(stop).is_some())
 }
 
 #[cfg(test)]
