@@ -716,7 +716,7 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
             mut warn_rx,
             mut info_rx,
         } = client;
-        let mut compared = false;
+        let (mut compared, mut first_came) = (false, false);
         let end = loop {
             let event = tokio::select! {
                 event = event_rx.recv() => match event {
@@ -739,6 +739,11 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
             match event {
                 Event::IndexedFilter(filter) => {
                     let (height, block) = (filter.height(), filter.block_hash());
+                    // The one of a new block may come before the client looks back, and comes again then
+                    first_came |= height == before_first + 1;
+                    if !first_came {
+                        continue;
+                    }
                     if filter.contains_any(&scripts()) && !there.contains(&block) {
                         if requester.get_block(block).await.is_err() {
                             missing = Some(block);
