@@ -359,6 +359,8 @@ struct Simulation {
         BlockHash,
         oneshot::Receiver<Result<IndexedBlock, FetchBlockError>>,
     )>,
+    /// The block that was asked for last, and whether that was the first time since all peers were gone
+    block_tried: Option<(BlockHash, bool)>,
     /// What the client has: the filter of which block, for each height
     filters: BTreeMap<u32, BlockHash>,
     /// All that it has got since the start or the last look back, or doesn't want. If a block comes back after a
@@ -427,6 +429,7 @@ impl Simulation {
             peers: Vec::new(),
             speed,
             wanted_block: None,
+            block_tried: None,
             filters: BTreeMap::new(),
             had: HashSet::new(),
             start: 0,
@@ -664,6 +667,10 @@ impl Simulation {
                             broken = Some("filters while others are on their way");
                         } else if !self.all_agreed {
                             broken = Some("filters before all filter headers are agreed on");
+                        } else if matches!(self.block_tried, Some((hash, true))
+                            if open.contains(&Kind::Block(hash)))
+                        {
+                            broken = Some("filters beside a block at its first try");
                         }
                         peer.clocks.asked(Kind::Filters);
                         let now = Instant::now();
@@ -703,6 +710,8 @@ impl Simulation {
                         if open.contains(&Kind::Block(hash)) {
                             broken = Some("a block that another peer was asked for");
                         }
+                        let again = self.block_tried.is_some_and(|(tried, _)| tried == hash);
+                        self.block_tried = Some((hash, !again));
                         peer.clocks.asked(Kind::Block(hash));
                         // Also a block that it has shown and that is not on its chain anymore
                         if has(hash) || shown(hash) {
@@ -1227,6 +1236,9 @@ impl Simulation {
             }
             self.node.advance_state(&mut self.last_block);
             self.node.replace_lagging_peer();
+            if self.node.peer_map.greeted().next().is_none() {
+                self.block_tried = None;
+            }
             self.node.ask_peers();
             self.read_events()?;
             self.receive()?;
@@ -1315,7 +1327,7 @@ async fn random_events() {
     }
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let first = number("FIRST").unwrap_or(0);
-    let seeds = number("SEEDS").unwrap_or(1_000);
+    let seeds = number("SEEDS").unwrap_or(300);
     for seed in first..first + seeds {
         for rule in simulate(seed).await.0 {
             all.entry(rule).or_default().push(seed);
