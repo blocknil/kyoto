@@ -387,6 +387,10 @@ const WEAK: Line = Line {
     drops_out_every: Some(60),
     ..FAIR
 };
+const WEAK_AND_PAID: Line = Line {
+    payment: true,
+    ..WEAK
+};
 
 impl Counts {
     /// Takes the time that `bytes` need on the line.
@@ -638,7 +642,7 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
     let mut warnings = Vec::new();
     let (mut clients, mut without_progress) = (0, 0);
     let mut largest = (0, None);
-    let mut payment = None;
+    let (mut payment, mut paid) = (None, !line.payment);
     // A client ends when its nodes are used up. The next one goes on from there with others, as long as there
     // is some progress.
     let tip = loop {
@@ -710,7 +714,7 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
                     largest = largest.max((contents.len(), Some(block)));
                     read.push((height, block, FilterHash::hash(&contents)));
                     // The largest filter is one of a large block
-                    if line.payment && read.len() == 40 {
+                    if !paid && payment.is_none() && read.len() >= 40 {
                         let (requester, block) = (requester.clone(), largest.1.unwrap());
                         payment = Some(tokio::spawn(async move {
                             let asked = Instant::now();
@@ -718,7 +722,8 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
                             let block = tokio::time::timeout(Duration::from_secs(300), block).await;
                             let size =
                                 block.map(|block| block.map(|block| block.block.total_size()));
-                            (asked.elapsed().as_secs_f32(), format!("{size:?}"))
+                            let there = matches!(size, Ok(Ok(_)));
+                            (there, asked.elapsed().as_secs_f32(), format!("{size:?}"))
                         }));
                     }
                 }
@@ -736,10 +741,9 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
             }
         };
         if let Some(payment) = payment.take() {
-            println!(
-                "RESULT   Whole block, seconds and size: {:?}",
-                payment.await.unwrap()
-            );
+            let (there, seconds, size) = payment.await.unwrap();
+            println!("RESULT   Whole block, client {clients}: {seconds:.1} seconds, {size}");
+            paid = there;
         }
         let _ = requester.shutdown();
         without_progress = if read.len() > before {
@@ -808,6 +812,7 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
         on_wire.iter().collect::<HashSet<_>>().len()
     );
     let tip = tip.unwrap_or_else(|why| panic!("not finished: {why}"));
+    assert!(paid, "the block of the payment didn't come");
     // Each filter once and in order, from the first one missing to the last block
     let first = START.0 + blocks as u32;
     let heights: Vec<u32> = read.iter().map(|(height, ..)| *height).collect();
@@ -975,6 +980,41 @@ async fn fair_a_month() {
 #[ignore = "talks to public nodes"]
 async fn slow_two_days_and_a_payment() {
     let [_, again] = measure("slow two days and a payment", 2 * DAY, SLOW_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_a_week_and_a_payment() {
+    let [_, again] = measure("slow a week and a payment", 7 * DAY, SLOW_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn slow_a_month_and_a_payment() {
+    let [_, again] = measure("slow a month and a payment", 30 * DAY, SLOW_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_two_days_and_a_payment() {
+    let [_, again] = measure("weak two days and a payment", 2 * DAY, WEAK_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_a_week_and_a_payment() {
+    let [_, again] = measure("weak a week and a payment", 7 * DAY, WEAK_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn weak_a_month_and_a_payment() {
+    let [_, again] = measure("weak a month and a payment", 30 * DAY, WEAK_AND_PAID).await;
     limit(&again, 200_000);
 }
 
