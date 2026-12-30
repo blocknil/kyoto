@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio::{
     sync::mpsc::{Receiver, UnboundedReceiver},
-    time::MissedTickBehavior,
+    time::{Instant, MissedTickBehavior},
 };
 
 use crate::{
@@ -25,13 +25,13 @@ use crate::{
         block_queue::{BlockQueue, ProcessBlockResponse},
         chain::Chain,
         error::{CFHeaderSyncError, CFilterSyncError},
-        CFHeaderChanges, ChainState, Checkpoint, FilterCheck, HeaderSyncEffect, IndexedHeader,
+        CFHeaderChanges, ChainState, Checkpoint, HeaderSyncEffect, IndexedHeader,
     },
     error::FetchBlockError,
     messages::ClientRequest,
     network::{
-        peer_map::PeerMap, LastBlockMonitor, MainThreadMessage, PeerId, PeerMessage,
-        PeerThreadMessage,
+        peer_map::{ManagedPeer, PeerMap, Question, ASK_LAGGING_PEER_EVERY},
+        LastBlockMonitor, MainThreadMessage, PeerId, PeerMessage, PeerThreadMessage,
     },
     Config, IndexedBlock, NodeState, Package, Snapshot,
 };
@@ -45,15 +45,10 @@ use super::{
 
 pub(crate) const WTXID_VERSION: u32 = 70016;
 const LOOP_TIMEOUT: Duration = Duration::from_millis(10);
+// A `headers` message with fewer is the last one
+const MAX_HEADERS: usize = 2_000;
 
 type PeerRequirement = usize;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FilterDownloads {
-    #[default]
-    Running,
-    Paused,
-}
 
 /// A compact block filter node. Nodes download Bitcoin block headers, block filters, and blocks to send relevant events to a client.
 #[derive(Debug)]
@@ -67,7 +62,10 @@ pub struct Node {
     client_rx: UnboundedReceiver<ClientMessage>,
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
-    filter_downloads: FilterDownloads,
+    // The block that was asked for last, and whether a batch of filters was read since it had the line to itself
+    block_asked: Option<(BlockHash, bool)>,
+    // All filter headers were agreed on, and the filters are being downloaded since
+    filters_begun: bool,
 }
 
 impl Node {
@@ -130,11 +128,12 @@ impl Node {
                 peer_map,
                 required_peers: required_peers.into(),
                 dialog,
-                block_queue: BlockQueue::new(peer_timeout_config.response_timeout),
+                block_queue: BlockQueue::new(),
                 client_rx,
                 peer_thread_rx,
                 headers_only_sync,
-                filter_downloads: Default::default(),
+                block_asked: None,
+                filters_begun: false,
             },
             client,
         )
@@ -158,20 +157,23 @@ impl Node {
         loop {
             // Try to advance the state of the node
             self.advance_state(&mut last_block);
+            self.replace_lagging_peer();
+            self.ask_peers();
             // Connect to more peers if we need them and remove old connections
             self.dispatch().await?;
-            // If there are blocks we need in the queue, we should request them of a random peer
-            self.get_blocks();
             // Either handle a message from a remote peer or from our client
             select! {
                 peer = self.peer_thread_rx.recv() => {
                     match peer {
+                        // Nothing from it counts anymore
+                        Some(peer_thread) if self.peer_map.is_gone(peer_thread.nonce) => continue,
                         Some(peer_thread) => {
                             match peer_thread.message {
                                 PeerMessage::Version(version) => {
                                     self.peer_map.set_services(peer_thread.nonce, version.services);
-                                    let response = self.handle_version(peer_thread.nonce, version).await?;
-                                    self.peer_map.send_message(peer_thread.nonce, response);
+                                    if let Some(response) = self.handle_version(peer_thread.nonce, version).await? {
+                                        self.peer_map.send_message(peer_thread.nonce, response);
+                                    }
                                     crate::debug!(format!("[{}]: version", peer_thread.nonce));
                                 }
                                 PeerMessage::Headers(headers) => {
@@ -190,11 +192,8 @@ impl Node {
                                 }
                                 PeerMessage::FilterHeaders(cf_headers) => {
                                     crate::debug!(format!("[{}]: filter headers", peer_thread.nonce));
-                                    match self.handle_cf_headers(peer_thread.nonce, cf_headers).await {
-                                        Some(response) => {
-                                            self.peer_map.broadcast(response);
-                                        }
-                                        None => continue,
+                                    if let Some(response) = self.handle_cf_headers(peer_thread.nonce, cf_headers).await {
+                                        self.peer_map.broadcast(response);
                                     }
                                 }
                                 PeerMessage::Filter(filter) => {
@@ -213,12 +212,7 @@ impl Node {
                                 },
                                 PeerMessage::NewBlocks(blocks) => {
                                     crate::debug!(format!("[{}]: inv", peer_thread.nonce));
-                                    match self.handle_inventory_blocks(blocks) {
-                                        Some(response) => {
-                                            self.peer_map.send_message(peer_thread.nonce, response);
-                                        }
-                                        None => continue,
-                                    }
+                                    self.handle_inventory_blocks(peer_thread.nonce, blocks);
                                 }
                                 PeerMessage::FeeFilter(feerate) => {
                                     self.peer_map.set_broadcast_min(peer_thread.nonce, feerate);
@@ -236,9 +230,7 @@ impl Node {
                                 self.broadcast_transaction(transaction).await;
                             },
                             ClientMessage::Rescan(height_opt) => {
-                                if let Some(response) = self.rescan(height_opt) {
-                                    self.peer_map.broadcast(response);
-                                }
+                                self.rescan(height_opt);
                             },
                             ClientMessage::GetBlock(request) => {
                                 let (block_hash, _) = request.data();
@@ -365,11 +357,156 @@ impl Node {
         Ok(())
     }
 
-    // If there are blocks in the queue, we should request them of a random peer
-    fn get_blocks(&mut self) {
-        if let Some(block_request) = self.pop_block_queue() {
-            crate::debug!("Sending block request to random peer");
-            self.peer_map.send_random(block_request);
+    // The one place where anything is asked for. It only depends on the current state, so nothing and nobody can
+    // be forgotten, whatever happened before. Everything else only writes down what has arrived.
+    //
+    // Each peer without an open question gets the first one that fits.
+    fn ask_peers(&mut self) {
+        let get_headers = MainThreadMessage::GetHeaders(self.headers_request());
+        let (tip, height) = (
+            self.chain.header_chain.tip_hash(),
+            self.chain.header_chain.height(),
+        );
+        // `advance_state` has checked that some are missing
+        let get_filter_headers = (self.state == NodeState::HeadersSynced)
+            .then(|| self.chain.next_cf_header_message())
+            .map(|request| {
+                let stop_height = self.chain.header_chain.height_of_hash(request.stop_hash);
+                (request, stop_height.unwrap_or(height))
+            });
+        let chain = &self.chain;
+        let one_syncs = self.peer_map.greeted().any(|(_, p)| p.syncs_headers());
+        let mut ask = Vec::new();
+        for (id, peer) in self.peer_map.greeted() {
+            if peer.question().is_some() {
+                continue;
+            }
+            // Filter headers have to be compared, so all peers are asked. As BIP-157 requires, each must have
+            // shown the last block of the request or one above it.
+            let filter_headers = get_filter_headers.as_ref().filter(|(_, stop_height)| {
+                shown_height(chain, peer) >= *stop_height && !chain.has_answered(id)
+            });
+            if let Some((request, _)) = filter_headers {
+                let question = Question::FilterHeaders(request.start_height, request.stop_hash);
+                let message = MainThreadMessage::GetFilterHeaders(request.clone());
+                ask.push((id, question, message));
+                continue;
+            }
+            let ask_again = |(at, newest): (Instant, BlockHash)| {
+                let is_due = newest != tip || at.elapsed() >= ASK_LAGGING_PEER_EVERY;
+                is_due && !has_newest(chain, peer)
+            };
+            if peer.has_more || !one_syncs && peer.headers_asked.is_none_or(ask_again) {
+                peer.headers_asked = Some((Instant::now(), tip));
+                ask.push((id, Question::Headers, get_headers.clone()));
+            }
+        }
+        for (id, question, message) in ask {
+            self.peer_map.ask(id, question, message);
+        }
+        self.ask_for_block();
+        self.ask_for_filters();
+    }
+
+    // As BIP-157 recommends, blocks come from random peers.
+    fn ask_for_block(&mut self) {
+        // The line has failed then, and not the peer. Of a single one that can't be told.
+        if self.required_peers > 1 && self.peer_map.greeted().next().is_none() {
+            self.block_asked = None;
+        }
+        let Some((hash, block_type)) = self.block_queue.pop() else {
+            return;
+        };
+        // A single peer can't send filters beside a block. If it has cost one already, they go first, unless the
+        // client takes no more of them: it may be waiting for the block.
+        if self.required_peers == 1
+            && self.block_asked.is_some_and(|(asked, _)| asked == hash)
+            && self.state != NodeState::FiltersSynced
+            && self.dialog.can_fit_filter_batch()
+        {
+            return;
+        }
+        let chain = &self.chain;
+        let height = chain.header_chain.height_of_hash_canonical_only(hash);
+        if self
+            .peer_map
+            .is_asked(|open| matches!(open, Question::Block(asked, _) if asked == hash))
+        {
+            return;
+        }
+        let has_block = |_, peer: &ManagedPeer| Some(shown_height(chain, peer)) >= height;
+        if let Some(id) = self.peer_map.random_free(has_block) {
+            // It has the line to itself. If it has cost a peer then, the filters go on beside it, and it has the
+            // line again once a batch was read: on a weak line a large block takes too long beside them.
+            let may_pause = |(asked, filters_read)| asked != hash || filters_read;
+            let alone = self.block_asked.is_none_or(may_pause);
+            self.block_asked = Some((hash, false));
+            let message = MainThreadMessage::GetBlock(hash, block_type);
+            self.peer_map.ask(id, Question::Block(hash, alone), message);
+        }
+    }
+
+    // Filters are checked against headers the required peers agreed on, so one copy is enough, from one of
+    // them: these are known to have the blocks.
+    fn ask_for_filters(&mut self) {
+        let chain = &self.chain;
+        let on_their_way = self
+            .peer_map
+            .is_asked(|open| matches!(open, Question::Block(_, true) | Question::Filters(_, true)));
+        if !self.filters_begun
+            || on_their_way
+            || !chain.is_agreed_filter_missing()
+            || !self.dialog.can_fit_filter_batch()
+        {
+            return;
+        }
+        let agreed = chain.agreed_peers();
+        if let Some(id) = self.peer_map.random_free(|id, _| agreed.contains(&id)) {
+            let request = self.chain.next_filter_message();
+            let question = Question::Filters(request.stop_hash, true);
+            let message = MainThreadMessage::GetFilters(request);
+            self.peer_map.ask(id, question, message);
+        } else if !self.peer_map.greeted().any(|(id, _)| agreed.contains(&id)) {
+            // None of them is left, so the peers that took their place have to agree first
+            self.chain.header_chain.forget_unchecked_commitments();
+            self.filters_begun = false;
+            self.state = self.state.min(NodeState::HeadersSynced);
+        }
+    }
+
+    fn block_shown(&mut self, peer_id: PeerId, block: BlockHash) {
+        let height = |hash| self.chain.header_chain.height_of_hash(hash);
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            if height(block).is_none() {
+                // Once for each such block
+                if peer.told.replace(block) != Some(block) {
+                    peer.headers_asked = None;
+                }
+            } else if height(block) >= peer.shown.and_then(height) {
+                peer.shown = Some(block);
+            }
+        }
+    }
+
+    // One on another branch of the same height can't agree on the newest block either.
+    fn replace_lagging_peer(&mut self) {
+        let chain = &self.chain;
+        if let Some(id) = self.peer_map.lagging(|peer| has_newest(chain, peer)) {
+            self.replace_peer(id, ConnectionFailure::Lagging);
+        }
+    }
+
+    fn replace_peer(&mut self, id: PeerId, reason: ConnectionFailure) {
+        self.dialog.send_warning(Warning::ConnectionFailed(reason));
+        self.peer_map
+            .send_message(id, MainThreadMessage::Disconnect);
+    }
+
+    fn headers_request(&self) -> GetHeadersMessage {
+        GetHeadersMessage {
+            version: WTXID_VERSION,
+            locator_hashes: self.chain.header_chain.locators(),
+            stop_hash: BlockHash::all_zeros(),
         }
     }
 
@@ -387,8 +524,19 @@ impl Node {
     // Try to continue with the syncing process
     fn advance_state(&mut self, last_block: &mut LastBlockMonitor) {
         match self.state {
-            // This state is updated upon receiving new block headers
-            NodeState::Behind => (),
+            NodeState::Behind => {
+                let answered = self.peer_map.greeted().any(|(_, peer)| peer.answered);
+                if answered && !self.peer_map.greeted().any(|(_, p)| p.syncs_headers()) {
+                    self.state = NodeState::HeadersSynced;
+                    self.peer_map.broadcast(MainThreadMessage::SendHeaders);
+                    // Those that came later were checked when they greeted
+                    let peers = self.peer_map.greeted();
+                    let unfit = peers.filter(|(_, peer)| !peer.offers_filters());
+                    for id in unfit.map(|(id, _)| id).collect::<Vec<_>>() {
+                        self.replace_peer(id, ConnectionFailure::NoCompactFilters);
+                    }
+                }
+            }
             NodeState::HeadersSynced => {
                 if self.headers_only_sync {
                     self.state = NodeState::FiltersSynced;
@@ -403,11 +551,10 @@ impl Node {
             NodeState::FilterHeadersSynced => {
                 if self.chain.is_filters_synced() {
                     self.state = NodeState::FiltersSynced;
+                    self.filters_begun = false;
                     self.emit_sync_complete();
-                } else if self.filter_downloads == FilterDownloads::Paused {
-                    if let Some(next_filters) = self.next_filter_request() {
-                        self.peer_map.send_random(next_filters);
-                    }
+                } else {
+                    self.filters_begun = true;
                 }
             }
             NodeState::FiltersSynced => {
@@ -440,53 +587,18 @@ impl Node {
         }
     }
 
-    // After we receiving some chain-syncing message, we decide what chain of data needs to be
-    // requested next.
-    fn next_stateful_message(&mut self) -> Option<MainThreadMessage> {
-        if self.state == NodeState::Behind {
-            let headers = GetHeadersMessage {
-                version: WTXID_VERSION,
-                locator_hashes: self.chain.header_chain.locators(),
-                stop_hash: BlockHash::all_zeros(),
-            };
-            return Some(MainThreadMessage::GetHeaders(headers));
-        }
-        if self.headers_only_sync {
-            return None;
-        }
-        if !self.chain.is_cf_headers_synced() {
-            return Some(MainThreadMessage::GetFilterHeaders(
-                self.chain.next_cf_header_message(),
-            ));
-        } else if !self.chain.is_filters_synced() {
-            return self.next_filter_request();
-        }
-        None
-    }
-
-    fn next_filter_request(&mut self) -> Option<MainThreadMessage> {
-        if !self.dialog.can_fit_filter_batch() {
-            self.filter_downloads = FilterDownloads::Paused;
-            return None;
-        }
-        self.filter_downloads = FilterDownloads::Running;
-        Some(MainThreadMessage::GetFilters(
-            self.chain.next_filter_message(),
-        ))
-    }
-
     // We accepted a handshake with a peer but we may disconnect if they do not support CBF
     async fn handle_version(
         &mut self,
         nonce: PeerId,
         version_message: VersionMessage,
-    ) -> Result<MainThreadMessage, NodeError> {
+    ) -> Result<Option<MainThreadMessage>, NodeError> {
         if version_message.version < WTXID_VERSION {
             self.dialog.send_warning(Warning::ConnectionFailed(
                 ConnectionFailure::UnsupportedVersion,
             ));
             self.peer_map.ban(nonce).await;
-            return Ok(MainThreadMessage::Disconnect);
+            return Ok(Some(MainThreadMessage::Disconnect));
         }
         match self.state {
             NodeState::Behind => (),
@@ -498,7 +610,7 @@ impl Node {
                         ConnectionFailure::NoCompactFilters,
                     ));
                     self.peer_map.ban(nonce).await;
-                    return Ok(MainThreadMessage::Disconnect);
+                    return Ok(Some(MainThreadMessage::Disconnect));
                 }
             }
         }
@@ -524,55 +636,52 @@ impl Node {
         if self.peer_map.live().eq(&self.required_peers) {
             self.dialog.send_info(Info::ConnectionsMet);
         }
-        // Even if we start the node as caught up in terms of height, we need to check for reorgs. So we can send this unconditionally.
-        let next_headers = GetHeadersMessage {
-            version: WTXID_VERSION,
-            locator_hashes: self.chain.header_chain.locators(),
-            stop_hash: BlockHash::all_zeros(),
-        };
-        Ok(MainThreadMessage::GetHeaders(next_headers))
+        Ok(None)
     }
 
-    // We always send headers to our peers, so our next message depends on our state
+    // Block headers may answer a request or announce a block, which can't be told apart.
     async fn handle_headers(
         &mut self,
         peer_id: PeerId,
         headers: Vec<Header>,
     ) -> Option<MainThreadMessage> {
-        let chain = &mut self.chain;
-        match chain.sync_chain(headers) {
-            Ok(effect) => match effect {
-                HeaderSyncEffect::Added => {
-                    if self.state != NodeState::Behind {
-                        self.state = NodeState::Behind;
-                    }
-                    self.dialog
-                        .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
+        let last = headers.last().map(Header::block_hash);
+        let is_full = headers.len() >= MAX_HEADERS;
+        let newest = self.chain.header_chain.tip_hash();
+        let has_new = match self.chain.sync_chain(headers) {
+            Ok(HeaderSyncEffect::Empty) => false,
+            Ok(effect) => {
+                // Otherwise it is on another branch
+                if self.chain.header_chain.tip_hash() != newest {
+                    self.peer_map.wait_for_new_block();
                 }
-                HeaderSyncEffect::Empty => {
-                    if self.state == NodeState::Behind {
-                        self.state = NodeState::HeadersSynced;
-                        self.peer_map
-                            .send_message(peer_id, MainThreadMessage::SendHeaders);
-                    }
-                }
-                HeaderSyncEffect::Reorg(reorgs) => {
-                    if self.state != NodeState::Behind {
-                        self.state = NodeState::Behind;
-                    }
-                    self.dialog
-                        .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
+                self.state = self.state.min(NodeState::HeadersSynced);
+                self.dialog
+                    .send_info(Info::NewChainHeight(self.chain.header_chain.height()));
+                if let HeaderSyncEffect::Reorg(reorgs) = effect {
                     self.block_queue.remove(&reorgs);
                 }
-            },
+                true
+            }
             Err(_) => {
                 self.dialog
                     .send_warning(Warning::PeerMisbehaved(Misbehavior::InvalidHeaders));
                 self.peer_map.ban(peer_id).await;
                 return Some(MainThreadMessage::Disconnect);
             }
+        };
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            peer.answered(|question| *question == Question::Headers);
+            peer.answered = true;
+            peer.has_more = is_full && has_new;
+            if peer.has_more {
+                self.state = NodeState::Behind;
+            }
         }
-        self.next_stateful_message()
+        if let Some(last) = last {
+            self.block_shown(peer_id, last);
+        }
+        None
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
@@ -581,17 +690,28 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
+        let stop_hash = cf_headers.stop_hash;
+        let peer = self.peer_map.greeted_peer(peer_id);
+        let question = peer.and_then(|peer| {
+            peer.answered(|q| matches!(q, Question::FilterHeaders(_, stop) if *stop == stop_hash))
+        });
+        // Nobody asked for it, or something else is needed by now
+        if !matches!(question, Some(Question::FilterHeaders(start, stop)) if self.chain.is_cf_header_request((start, stop)))
+        {
+            return None;
+        }
+        // All that agree have to be connected at the same time, or a few peers that come and go could outvote the
+        // honest ones
+        let connected: Vec<_> = self.peer_map.greeted().map(|(id, _)| id).collect();
+        self.chain.forget_votes_of_others(&connected);
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
-            Ok(potential_message) => match potential_message {
-                CFHeaderChanges::AddedToQueue => None,
-                CFHeaderChanges::Extended => self.next_stateful_message(),
-                CFHeaderChanges::Conflict => {
-                    self.dialog.send_warning(Warning::PeerMisbehaved(
-                        Misbehavior::ConflictingFilterHeaders,
-                    ));
-                    Some(MainThreadMessage::Disconnect)
-                }
-            },
+            Ok(CFHeaderChanges::Conflict) => {
+                self.dialog.send_warning(Warning::PeerMisbehaved(
+                    Misbehavior::ConflictingFilterHeaders,
+                ));
+                Some(MainThreadMessage::Disconnect)
+            }
+            Ok(_) => None,
             Err(e) => {
                 let misbehavior = match e {
                     CFHeaderSyncError::UnrequestedStophash => Misbehavior::UnsolicitedMessage,
@@ -616,14 +736,25 @@ impl Node {
         peer_id: PeerId,
         filter: CFilter,
     ) -> Option<MainThreadMessage> {
+        let (mut question, mut ended) = (None, None);
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            question = peer.question();
+            // The last one ends the batch, needed or not
+            ended = peer.answered(
+                |q| matches!(q, Question::Filters(stop, _) if *stop == filter.block_hash),
+            );
+        }
+        let outdated = matches!(question, Some(Question::Filters(_, false)));
         match self.chain.sync_filter(filter) {
-            Ok(potential_message) => {
-                let FilterCheck { was_last_in_batch } = potential_message;
-                if was_last_in_batch && !self.chain.is_filters_synced() {
-                    return self.next_filter_request();
+            Ok(_) => {
+                let alone = |open| matches!(open, Question::Block(_, true));
+                if let Some((_, filters_read)) = &mut self.block_asked {
+                    *filters_read |= ended.is_some() && !self.peer_map.is_asked(alone);
                 }
                 None
             }
+            // The rest of a batch from before the client looked back, unless it is false
+            Err(e) if outdated && !matches!(e, CFilterSyncError::MisalignedFilterHash) => None,
             Err(e) => {
                 let misbehavior = match e {
                     CFilterSyncError::UnrequestedStophash => Misbehavior::UnsolicitedMessage,
@@ -640,6 +771,9 @@ impl Node {
     // Scan a block for transactions.
     async fn handle_block(&mut self, peer_id: PeerId, block: Block) -> Option<MainThreadMessage> {
         let block_hash = block.block_hash();
+        if let Some(peer) = self.peer_map.greeted_peer(peer_id) {
+            peer.answered(|q| matches!(q, Question::Block(hash, _) if *hash == block_hash));
+        }
         let height = match self.chain.header_chain.height_of_hash(block_hash) {
             Some(height) => height,
             None => {
@@ -683,66 +817,48 @@ impl Node {
         None
     }
 
-    // The block queue holds all the block hashes we may be interested in
-    fn pop_block_queue(&mut self) -> Option<MainThreadMessage> {
-        if matches!(
-            self.state,
-            NodeState::FilterHeadersSynced | NodeState::FiltersSynced
-        ) {
-            let next_block = self.block_queue.pop();
-            return next_block
-                .map(|(hash, block_type)| MainThreadMessage::GetBlock(hash, block_type));
-        }
-        None
-    }
-
     // A peer announced new blocks with an `inv` instead of `headers`. Bitcoin Core
     // falls back to inv-of-tip, even after BIP-130 `sendheaders`, when more than
     // eight blocks connect in a single announcement round or when a block queued
-    // for announcement was reorganized away. Probe the announcing peer with
-    // `getheaders` and let the response drive any state changes through the usual
-    // `handle_headers` path. Deliberately no `NodeState` mutation, no filter queue
-    // changes, no tip assumption, and no `LastBlockMonitor` reset on the inv itself.
-    fn handle_inventory_blocks(&mut self, blocks: Vec<BlockHash>) -> Option<MainThreadMessage> {
-        // A header sync is already in progress.
-        if self.state == NodeState::Behind {
-            return None;
+    // for announcement was reorganized away. The announcing peer is asked for the
+    // headers, and its answer drives any state changes. Deliberately no `NodeState`
+    // mutation, no tip assumption, and no `LastBlockMonitor` reset on the inv itself.
+    fn handle_inventory_blocks(&mut self, peer_id: PeerId, blocks: Vec<BlockHash>) {
+        for block in blocks {
+            self.block_shown(peer_id, block);
         }
-        if blocks
-            .into_iter()
-            .all(|block| self.chain.header_chain.contains(block))
-        {
-            return None;
-        }
-        let next_headers = GetHeadersMessage {
-            version: WTXID_VERSION,
-            locator_hashes: self.chain.header_chain.locators(),
-            stop_hash: BlockHash::all_zeros(),
-        };
-        Some(MainThreadMessage::GetHeaders(next_headers))
     }
 
     // Clear the filter hash cache and redownload the filters.
-    fn rescan(&mut self, height_opt: Option<u32>) -> Option<MainThreadMessage> {
+    fn rescan(&mut self, height_opt: Option<u32>) {
         match self.state {
-            NodeState::Behind => None,
-            NodeState::HeadersSynced => None,
+            NodeState::Behind | NodeState::HeadersSynced => (),
             _ => {
                 self.headers_only_sync = false;
+                self.filters_begun = false;
                 self.chain.clear_filters();
+                self.peer_map.outdate_filters();
                 if let Some(height) = height_opt {
                     self.chain.assume_checked_to(height);
                 }
-                if !self.chain.is_cf_headers_synced() {
-                    self.state = NodeState::HeadersSynced;
-                    Some(MainThreadMessage::GetFilterHeaders(
-                        self.chain.next_cf_header_message(),
-                    ))
-                } else {
-                    self.state = NodeState::FilterHeadersSynced;
-                    self.next_filter_request()
-                }
+                self.state = NodeState::HeadersSynced;
             }
         }
     }
+}
+
+// The height of the highest block of our chain that the peer is known to have. Every peer has the genesis block.
+fn shown_height(chain: &Chain, peer: &ManagedPeer) -> u32 {
+    let blocks = [peer.shown, peer.told].into_iter().flatten();
+    let heights = blocks.filter_map(|hash| chain.header_chain.height_of_hash_canonical_only(hash));
+    heights.max().unwrap_or(0)
+}
+
+// A peer can't show the block of a checkpoint.
+fn has_newest(chain: &Chain, peer: &ManagedPeer) -> bool {
+    let chain_is_known = chain
+        .header_chain
+        .header_at_hash(chain.header_chain.tip_hash())
+        .is_some();
+    !chain_is_known || shown_height(chain, peer) >= chain.header_chain.height()
 }

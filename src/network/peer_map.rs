@@ -1,15 +1,10 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-    net::IpAddr,
-    sync::Arc,
-};
+use std::{collections::HashSet, fmt::Debug, net::IpAddr, sync::Arc, time::Duration};
 
 use crate::network::addrman::Record;
 use bitcoin::{
     key::rand,
     p2p::{address::AddrV2, ServiceFlags},
-    FeeRate, Network, OutPoint, ScriptBuf, Transaction,
+    BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction,
 };
 use rand::{rngs::StdRng, seq::IteratorRandom, SeedableRng};
 use tokio::{
@@ -18,6 +13,7 @@ use tokio::{
         Mutex,
     },
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
@@ -38,6 +34,16 @@ use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 // How many addresses are drawn from the address book before giving up on finding a new peer.
 const NEW_PEER_SELECT_ATTEMPTS: usize = 20;
 
+// The required peers have to agree on each new block, so one that doesn't show it stops the sync. These are
+// rules of our own, as BIP-157 only asks to disconnect peers with significantly less work.
+pub(crate) const ASK_LAGGING_PEER_EVERY: Duration = Duration::from_secs(10);
+// For a block that arrives while the peer is connected. An honest peer normally has it within seconds, and a
+// client that hears nothing may give up after a minute.
+const PATIENCE_FOR_NEW_BLOCK: Duration = Duration::from_secs(30);
+// For a peer that lags behind when it connects. It missed the block before, and the client may be waiting for
+// its first sync.
+const PATIENCE_AT_GREETING: Duration = Duration::from_secs(10);
+
 fn deliver(
     main_thread_tx: &Sender<MainThreadMessage>,
     handle: &JoinHandle<Result<(), PeerError>>,
@@ -53,8 +59,26 @@ fn deliver(
     }
 }
 
+fn random() -> StdRng {
+    StdRng::from_entropy()
+}
+
+type Peers = std::collections::HashMap<PeerId, ManagedPeer>;
+
 // Preferred peers to connect to based on the user configuration
 type Whitelist = Vec<TrustedPeer>;
+
+// What a peer can be asked for
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    Headers,
+    // The first height and the last block
+    FilterHeaders(u32, BlockHash),
+    // Whether no filters are requested meanwhile
+    Block(BlockHash, bool),
+    // The last block, and whether the client hasn't looked back since
+    Filters(BlockHash, bool),
+}
 
 // A peer that is or was connected to the node
 #[derive(Debug)]
@@ -63,6 +87,51 @@ pub(crate) struct ManagedPeer {
     broadcast_min: FeeRate,
     main_thread_tx: Sender<MainThreadMessage>,
     handle: JoinHandle<Result<(), PeerError>>,
+    // When its version message arrived
+    greeted: Option<Instant>,
+    // What it was asked for and has not answered yet, and since when. It gets nothing else until then: peers
+    // answer in order, so another request would only wait there while its time runs out.
+    question: Option<(Question, Instant)>,
+    // The highest block we know that it has sent in a `headers` or `inv` message
+    pub(crate) shown: Option<BlockHash>,
+    // The last block it told of that we didn't know
+    pub(crate) told: Option<BlockHash>,
+    // When it was last asked for block headers, and which was our newest block then. Nothing if it has told of
+    // another block since.
+    pub(crate) headers_asked: Option<(Instant, BlockHash)>,
+    // Whether it has sent block headers, if only an empty message
+    pub(crate) answered: bool,
+    // Whether its last answer was full, so that there may be more
+    pub(crate) has_more: bool,
+    // Since when it is known to lack the newest block, without the time it was busy
+    pub(crate) lags: Option<Instant>,
+    // Whether a new block has arrived since it is connected
+    new_block: bool,
+}
+
+impl ManagedPeer {
+    // Time in which it was busy doesn't count as lagging.
+    pub(crate) fn answered(&mut self, answers: impl Fn(&Question) -> bool) -> Option<Question> {
+        let (question, asked) = self.question.take_if(|(question, _)| answers(question))?;
+        if let Some(lags) = self.lags.as_mut().filter(|_| question != Question::Headers) {
+            *lags += asked.elapsed();
+        }
+        Some(question)
+    }
+
+    pub(crate) fn question(&self) -> Option<Question> {
+        self.question.map(|(question, _)| question)
+    }
+
+    pub(crate) fn offers_filters(&self) -> bool {
+        let services = self.record.service_flags();
+        services.has(ServiceFlags::COMPACT_FILTERS)
+    }
+
+    // Until it has sent all its block headers, no other peer is asked for them.
+    pub(crate) fn syncs_headers(&self) -> bool {
+        self.has_more && matches!(self.question(), None | Some(Question::Headers))
+    }
 }
 
 /// A peer that is used solely for watching incoming transaction gossip.
@@ -93,7 +162,9 @@ pub(crate) struct PeerMap {
     network: Network,
     block_type: BlockType,
     peer_thread_tx: Sender<PeerThreadMessage>,
-    map: HashMap<PeerId, ManagedPeer>,
+    map: Peers,
+    // Told to disconnect or gone, but some of their messages may still be waiting
+    dropped: HashSet<PeerId>,
     gossip: GossipSubscriptionStatus,
     db: Arc<Mutex<AddressBook>>,
     connector: ConnectionType,
@@ -121,7 +192,8 @@ impl PeerMap {
             network,
             block_type,
             peer_thread_tx,
-            map: HashMap::new(),
+            map: Peers::new(),
+            dropped: HashSet::new(),
             gossip: GossipSubscriptionStatus::Unsubscribed,
             db: Arc::new(Mutex::new(AddressBook::new())),
             connector: connection_type,
@@ -133,6 +205,8 @@ impl PeerMap {
 
     // Remove any finished connections
     pub fn clean(&mut self) {
+        let gone = self.map.iter().filter(|(_, p)| p.handle.is_finished());
+        self.dropped.extend(gone.map(|(id, _)| *id));
         self.map.retain(|_, peer| !peer.handle.is_finished());
     }
 
@@ -244,6 +318,15 @@ impl PeerMap {
                 broadcast_min: FeeRate::BROADCAST_MIN,
                 main_thread_tx,
                 handle,
+                greeted: None,
+                question: None,
+                shown: None,
+                told: None,
+                headers_asked: None,
+                answered: false,
+                has_more: false,
+                lags: None,
+                new_block: false,
             },
         ))
     }
@@ -259,7 +342,93 @@ impl PeerMap {
     pub fn set_services(&mut self, nonce: PeerId, flags: ServiceFlags) {
         if let Some(peer) = self.map.get_mut(&nonce) {
             peer.record.update_service_flags(flags);
+            peer.greeted = Some(Instant::now());
         }
+    }
+
+    // The connected peers that have sent their version, without those that were told to go
+    pub fn greeted(&mut self) -> impl Iterator<Item = (PeerId, &mut ManagedPeer)> {
+        let dropped = &self.dropped;
+        let peers = self.map.iter_mut().map(|(id, peer)| (*id, peer));
+        peers.filter(|(id, peer)| {
+            peer.greeted.is_some() && !peer.handle.is_finished() && !dropped.contains(id)
+        })
+    }
+
+    pub fn greeted_peer(&mut self, id: PeerId) -> Option<&mut ManagedPeer> {
+        self.greeted().find(|(peer, _)| *peer == id).map(|(_, p)| p)
+    }
+
+    pub fn is_asked(&mut self, open: impl Fn(Question) -> bool) -> bool {
+        self.greeted()
+            .any(|(_, peer)| peer.question().is_some_and(&open))
+    }
+
+    // The client needs other filters now. Those on their way still come, but others may be asked for.
+    pub fn outdate_filters(&mut self) {
+        for (_, peer) in self.greeted() {
+            if let Some((Question::Filters(_, needed), _)) = &mut peer.question {
+                *needed = false;
+            }
+        }
+    }
+
+    // Ask a peer that has no open question.
+    pub fn ask(&mut self, id: PeerId, question: Question, message: MainThreadMessage) {
+        if let Some(peer) = self.greeted_peer(id) {
+            peer.question = Some((question, Instant::now()));
+            self.send_message(id, message);
+        }
+    }
+
+    // A random peer without an open question
+    pub fn random_free(&mut self, fits: impl Fn(PeerId, &ManagedPeer) -> bool) -> Option<PeerId> {
+        let free = self.greeted().filter(|(_, peer)| peer.question.is_none());
+        let free = free.filter(|(id, peer)| fits(*id, peer));
+        free.map(|(id, _)| id).choose(&mut random())
+    }
+
+    // Start to wait anew for the peers that have not shown the newest block
+    pub fn wait_for_new_block(&mut self) {
+        for (_, peer) in self.greeted() {
+            peer.lags = None;
+            // Right after the connection it is only new to us
+            let connected = peer
+                .greeted
+                .is_some_and(|at| at.elapsed() > PATIENCE_AT_GREETING);
+            peer.new_block |= connected;
+        }
+    }
+
+    // A peer to replace, as it has not shown the newest block for too long
+    pub fn lagging(&mut self, has_newest: impl Fn(&ManagedPeer) -> bool) -> Option<PeerId> {
+        // A block that only one peer knows may be kept back from the others on purpose
+        let widely_known = self.greeted().filter(|(_, p)| has_newest(p)).count() > 1;
+        let mut replace = None;
+        for (id, peer) in self.greeted() {
+            if has_newest(peer) {
+                peer.lags = None;
+            } else if peer.answered && peer.question.is_none() {
+                // It is asked for the block now
+                peer.lags.get_or_insert(Instant::now());
+            }
+            let patience = if widely_known && !peer.new_block {
+                PATIENCE_AT_GREETING
+            } else {
+                PATIENCE_FOR_NEW_BLOCK
+            };
+            let busy = !matches!(peer.question(), None | Some(Question::Headers));
+            if !busy && peer.lags.is_some_and(|since| since.elapsed() >= patience) {
+                replace = Some(id);
+            }
+        }
+        if replace.is_some() {
+            // One at a time: the others get their time anew
+            for (_, peer) in self.greeted() {
+                peer.lags = peer.lags.map(|_| Instant::now());
+            }
+        }
+        replace
     }
 
     // The minimum fee rate to successfully broadcast a transaction to all peers
@@ -279,7 +448,10 @@ impl PeerMap {
     }
 
     // Send a message to the specified peer
-    pub fn send_message(&self, nonce: PeerId, message: MainThreadMessage) {
+    pub fn send_message(&mut self, nonce: PeerId, message: MainThreadMessage) {
+        if matches!(message, MainThreadMessage::Disconnect) {
+            self.dropped.insert(nonce);
+        }
         if let Some(peer) = self.map.get(&nonce) {
             deliver(&peer.main_thread_tx, &peer.handle, message);
             return;
@@ -300,7 +472,10 @@ impl PeerMap {
     }
 
     // Broadcast to all connected peers, returning if at least one peer received the message.
-    pub fn broadcast(&self, message: MainThreadMessage) -> bool {
+    pub fn broadcast(&mut self, message: MainThreadMessage) -> bool {
+        if matches!(message, MainThreadMessage::Disconnect) {
+            self.dropped.extend(self.map.keys());
+        }
         let active = self.map.values().filter(|peer| !peer.handle.is_finished());
         let mut sends = Vec::new();
         for peer in active {
@@ -311,11 +486,17 @@ impl PeerMap {
 
     // Send to a random peer, returning true if the message was sent.
     pub fn send_random(&self, message: MainThreadMessage) -> bool {
-        let mut rng = StdRng::from_entropy();
+        let mut rng = random();
         if let Some((_, peer)) = self.map.iter().choose(&mut rng) {
             return deliver(&peer.main_thread_tx, &peer.handle, message);
         }
         false
+    }
+
+    // Whether it was told to go, or has hung up
+    pub fn is_gone(&self, id: PeerId) -> bool {
+        let peer = self.map.get(&id);
+        self.dropped.contains(&id) || peer.is_some_and(|peer| peer.handle.is_finished())
     }
 
     // Pull a peer from the configuration if we have one. If not, select a random peer from the database,
@@ -511,6 +692,147 @@ impl PeerMap {
                 .as_ref()
                 .is_none_or(|peer| peer.handle.is_finished()),
             GossipSubscriptionStatus::Unsubscribed => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use bitcoin::hashes::Hash;
+
+    use super::*;
+
+    fn peer_map() -> PeerMap {
+        let (info_tx, _) = mpsc::channel(1);
+        let (warn_tx, _) = mpsc::channel(1);
+        let (event_tx, _) = mpsc::unbounded_channel();
+        PeerMap::new(
+            mpsc::channel(1).0,
+            Network::Regtest,
+            BlockType::default(),
+            Vec::new(),
+            true,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx, usize::MAX)),
+            ConnectionType::default(),
+            PeerTimeoutConfig::default(),
+        )
+    }
+
+    // A connected peer that has just greeted, and has shown the newest block or nothing
+    fn greets(peers: &mut PeerMap, id: u32, has_newest: bool) {
+        let address = AddrV2::Ipv4(Ipv4Addr::LOCALHOST);
+        let peer = ManagedPeer {
+            record: Record::new_configured(address, 18444, ServiceFlags::NONE),
+            broadcast_min: FeeRate::BROADCAST_MIN,
+            main_thread_tx: mpsc::channel(1).0,
+            handle: tokio::spawn(std::future::pending()),
+            greeted: None,
+            question: None,
+            shown: has_newest.then(BlockHash::all_zeros),
+            told: None,
+            headers_asked: None,
+            answered: true,
+            has_more: false,
+            lags: None,
+            new_block: false,
+        };
+        peers.map.insert(PeerId(id), peer);
+        peers.set_services(PeerId(id), ServiceFlags::NONE);
+    }
+
+    // The peers that are replaced in the next `seconds`, and after how many. Ends early after `most` of them.
+    async fn replaced(peers: &mut PeerMap, most: usize, seconds: u64) -> Vec<(u32, u64)> {
+        let started = Instant::now();
+        let mut replaced = Vec::new();
+        while started.elapsed() < Duration::from_secs(seconds) && replaced.len() < most {
+            if let Some(id) = peers.lagging(|peer| peer.shown.is_some()) {
+                replaced.push((id.0, started.elapsed().as_secs()));
+                peers.map.remove(&id);
+                if replaced.len() == most {
+                    break;
+                }
+            }
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        replaced
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_lags_when_it_greets_is_replaced_soon() {
+        let mut peers = peer_map();
+        greets(&mut peers, 1, true);
+        greets(&mut peers, 2, true);
+        greets(&mut peers, 3, false);
+        // Another peer brings the block headers that the client has missed
+        tokio::time::advance(Duration::from_secs(2)).await;
+        peers.wait_for_new_block();
+        assert_eq!(replaced(&mut peers, 9, 300).await, [(3, 10)]);
+    }
+
+    // It answers after its filters, or hasn't answered for the first time yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_peer_is_not_lagging() {
+        let mut peers = peer_map();
+        greets(&mut peers, 1, true);
+        greets(&mut peers, 2, true);
+        greets(&mut peers, 3, false);
+        greets(&mut peers, 4, false);
+        assert_eq!(replaced(&mut peers, 9, 5).await, []);
+        let batch = Question::Filters(BlockHash::all_zeros(), true);
+        peers.ask(PeerId(3), batch, MainThreadMessage::Verack);
+        peers.map.get_mut(&PeerId(4)).unwrap().answered = false;
+        peers.map.get_mut(&PeerId(4)).unwrap().lags = None;
+        assert_eq!(replaced(&mut peers, 9, 100).await, []);
+        // The five seconds before still count
+        let ended = peers.greeted_peer(PeerId(3)).unwrap().answered(|_| true);
+        assert_eq!(ended, Some(batch));
+        assert_eq!(replaced(&mut peers, 9, 300).await, [(3, 5)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_has_30_seconds_for_a_new_block() {
+        let mut peers = peer_map();
+        greets(&mut peers, 1, true);
+        greets(&mut peers, 2, true);
+        greets(&mut peers, 3, false);
+        greets(&mut peers, 4, false);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        peers.wait_for_new_block();
+        // One at a time
+        let replaced = replaced(&mut peers, 9, 300).await;
+        assert_eq!(replaced.iter().map(|r| r.1).collect::<Vec<_>>(), [30, 60]);
+    }
+
+    // Each free peer that fits may be asked, not always the same one.
+    #[tokio::test(start_paused = true)]
+    async fn a_free_peer_is_chosen_at_random() {
+        let mut peers = peer_map();
+        (1..=5).for_each(|id| greets(&mut peers, id, true));
+        peers.ask(PeerId(4), Question::Headers, MainThreadMessage::Verack);
+        let mut chosen = HashSet::new();
+        for _ in 0..200 {
+            chosen.extend(peers.random_free(|id, _| id != PeerId(5)));
+        }
+        assert_eq!(chosen, HashSet::from([1, 2, 3].map(PeerId)));
+    }
+
+    // The first peer has found a block and tells nobody else, so all honest peers lag, also each new one.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_is_kept_back_costs_two_peers_a_minute() {
+        let mut peers = peer_map();
+        for id in 1..=3 {
+            greets(&mut peers, id, false);
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        peers.map.get_mut(&PeerId(1)).unwrap().shown = Some(BlockHash::all_zeros());
+        peers.wait_for_new_block();
+        for id in 4..14 {
+            let (_, seconds) = replaced(&mut peers, 1, 100).await[0];
+            assert!(seconds >= 30, "{seconds}");
+            assert!(peers.map.contains_key(&PeerId(1)));
+            greets(&mut peers, id, false);
         }
     }
 }

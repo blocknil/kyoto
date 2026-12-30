@@ -199,6 +199,8 @@ pub enum ConnectionFailure {
     TimedOut,
     /// The peer does not serve compact block filters.
     NoCompactFilters,
+    /// The peer did not show the newest block for too long.
+    Lagging,
     /// The peer uses a peer-to-peer protocol version the node does not support.
     UnsupportedVersion,
 }
@@ -211,6 +213,7 @@ impl core::fmt::Display for ConnectionFailure {
             ConnectionFailure::NoCompactFilters => {
                 write!(f, "peer does not serve compact block filters")
             }
+            ConnectionFailure::Lagging => write!(f, "peer does not have the newest block"),
             ConnectionFailure::UnsupportedVersion => {
                 write!(f, "peer protocol version is not supported")
             }
