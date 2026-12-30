@@ -410,6 +410,10 @@ impl Node {
 
     // As BIP-157 recommends, blocks come from random peers.
     fn ask_for_block(&mut self) {
+        // The line has failed then, and not the peer
+        if self.peer_map.greeted().next().is_none() {
+            self.block_asked = None;
+        }
         let Some((hash, block_type)) = self.block_queue.pop() else {
             return;
         };

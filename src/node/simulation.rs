@@ -1518,6 +1518,43 @@ async fn a_false_filter_of_an_outdated_batch_is_punished() {
     assert!(test.accused());
 }
 
+// A block has the line to itself. If it costs a peer, it is asked for beside the filters, but not if all are gone.
+#[tokio::test(start_paused = true)]
+async fn a_block_has_the_line_to_itself_once() {
+    let mut test = AskedForFilters::new().await;
+    let services = ServiceFlags::COMPACT_FILTERS;
+    let newest = test.world.header(test.world.best());
+    let (sender, _receiver) = oneshot::channel();
+    let request = ClientRequest::new((newest.block_hash(), None), sender);
+    test.node.block_queue.add(request);
+    // Whether the block is under way, and filters may not be requested
+    let asked = |test: &mut AskedForFilters| {
+        test.node.ask_for_block();
+        let mut peers = test.node.peer_map.greeted();
+        let block = |peer: &ManagedPeer| match peer.question() {
+            Some(Question::Block(_, alone)) => Some(alone),
+            _ => None,
+        };
+        peers.find_map(|(id, peer)| Some((id, block(peer)?)))
+    };
+    let (first, alone) = asked(&mut test).unwrap();
+    assert!(alone);
+    let index = test.peers.iter().position(|peer| peer.0 == first).unwrap();
+    test.peers.remove(index).2.send(()).unwrap();
+    tokio::task::yield_now().await;
+    let (_, alone) = asked(&mut test).unwrap();
+    assert!(!alone);
+    for (_, _, hang_up) in test.peers.drain(..) {
+        hang_up.send(()).unwrap();
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(asked(&mut test), None);
+    let connection = test.node.peer_map.connect_simulated(services);
+    test.node.peer_map.set_services(connection.0, services);
+    test.node.handle_headers(connection.0, vec![newest]).await;
+    assert_eq!(asked(&mut test), Some((connection.0, true)));
+}
+
 // A header that doesn't change our newest block is no reason to wait longer for those that lag.
 #[tokio::test(start_paused = true)]
 async fn a_block_of_another_branch_gives_no_new_time() {
