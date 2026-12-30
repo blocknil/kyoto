@@ -1473,6 +1473,12 @@ async fn simulate(seed: u64) -> (BTreeSet<String>, Vec<String>) {
     (simulation.broken, simulation.log)
 }
 
+// Whoever tries more seeds finds a few that fail, of two known kinds:
+// - "an honest peer ran out of time for a block" or "for a batch", at 0.5 Mbit per second only (62,500 bytes). One try
+//   beside the filters can cost two peers, that of the batch after one minute and that of the block after two. The
+//   block arrives at the next try, when it has the line to itself. Seeds 201, 2120, 2260, 50154 and 50511.
+// - "the client heard nothing for a minute", if one peer after the other falls silent right at the start, as each has
+//   20 seconds to answer. Seed 301022.
 #[tokio::test(start_paused = true)]
 async fn random_events() {
     let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
@@ -1731,6 +1737,35 @@ async fn a_block_has_the_line_to_itself_in_turns() {
     test.node.peer_map.set_services(connection.0, services);
     test.node.handle_headers(connection.0, vec![newest]).await;
     assert_eq!(asked(&mut test), Some((connection.0, true)));
+}
+
+// The batch that is under way when a block gets the line to itself still ends, but that is no reason to give the block
+// the line once more: no other batch was requested in between.
+#[tokio::test(start_paused = true)]
+async fn a_batch_from_before_the_block_doesnt_count() {
+    let mut test = AskedForFilters::new().await;
+    let hash = test.world.best();
+    let (sender, _receiver) = oneshot::channel();
+    let request = ClientRequest::new((hash, None), sender);
+    test.node.block_queue.add(request);
+    test.node.ask_for_block();
+    let is_asked = |node: &mut Node, alone| {
+        let block = Question::Block(hash, alone);
+        node.peer_map.is_asked(|open| open == block)
+    };
+    assert!(is_asked(&mut test.node, true));
+    let sends_filters = test.peers.last().unwrap().0;
+    for height in 0..=20 {
+        let filter = test.filter(height);
+        test.node.handle_filter(sends_filters, filter).await;
+    }
+    assert!(test.node.chain.is_filters_synced());
+    // The block doesn't come
+    for (_, peer) in test.node.peer_map.greeted() {
+        peer.answered(|_| true);
+    }
+    test.node.ask_for_block();
+    assert!(is_asked(&mut test.node, false));
 }
 
 // Three peers have to agree at the same time. Only answers to our requests count, and only while the peer is there.
