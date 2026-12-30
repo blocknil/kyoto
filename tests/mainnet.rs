@@ -434,7 +434,6 @@ struct Counted {
 impl Read for Counted {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.stream.read(buffer)?;
-        self.counts.wait(read);
         self.counts.socket[0].fetch_add(read as u64, Relaxed);
         Ok(read)
     }
@@ -445,6 +444,26 @@ impl Write for Counted {
         let written = self.stream.write(buffer)?;
         self.counts.socket[1].fetch_add(written as u64, Relaxed);
         Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// The slow line, on the side of the client: a large message has to arrive bit by bit, and it can only be passed
+/// on when it is there as a whole.
+struct Paced {
+    stream: TcpStream,
+    counts: Arc<Counts>,
+}
+
+impl Write for Paced {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        // As much as fits into a packet
+        let bytes = buffer.len().min(1_400);
+        self.counts.wait(bytes);
+        self.stream.write(&buffer[..bytes])
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -511,7 +530,10 @@ fn carry(
     let to_node = Protocol::new(network, role, None, None, from_node, counted()).ok()?;
     let from_client = BufReader::new(client.try_clone().unwrap());
     let role = Role::Responder;
-    let writer = client.try_clone().unwrap();
+    let writer = Paced {
+        stream: client.try_clone().unwrap(),
+        counts: counts.clone(),
+    };
     let to_client = Protocol::new(network, role, None, None, from_client, writer).ok()?;
     counts.note(connection, |c| c.encrypted = Some(Instant::now()));
     let (from_node, to_node) = to_node.into_split();
