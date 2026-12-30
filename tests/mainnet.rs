@@ -377,6 +377,15 @@ const SLOW: Line = Line {
     speed: Some(125_000),
     ..FAIR
 };
+const PAID: Line = Line {
+    speed: None,
+    payment: true,
+    ..FAIR
+};
+const FAIR_AND_PAID: Line = Line {
+    payment: true,
+    ..FAIR
+};
 const SLOW_AND_PAID: Line = Line {
     payment: true,
     ..SLOW
@@ -1066,6 +1075,34 @@ async fn weak_a_week_and_a_payment() {
 #[ignore = "talks to public nodes"]
 async fn weak_a_month_and_a_payment() {
     let [_, again] = measure("weak a month and a payment", 30 * DAY, WEAK_AND_PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn two_days_and_a_payment() {
+    let [_, again] = measure("two days and a payment", 2 * DAY, PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn a_week_and_a_payment() {
+    let [_, again] = measure("a week and a payment", 7 * DAY, PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn a_month_and_a_payment() {
+    let [_, again] = measure("a month and a payment", 30 * DAY, PAID).await;
+    limit(&again, 200_000);
+}
+
+#[tokio::test]
+#[ignore = "talks to public nodes"]
+async fn fair_a_week_and_a_payment() {
+    let [_, again] = measure("fair a week and a payment", 7 * DAY, FAIR_AND_PAID).await;
     limit(&again, 200_000);
 }
 
