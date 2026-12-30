@@ -821,8 +821,8 @@ async fn reorg_during_a_batch(blocks_before: usize) {
     assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
 }
 
-// The last block of the batch that is under way is replaced, so its filter never comes. The rest of the batch is
-// requested from another peer while the first one still sends it, so either may send the last filter.
+// The last blocks are replaced while filters are on their way, at sixty different points. The batch goes on, and
+// whoever hasn't agreed on the new blocks yet is asked as soon as it is free.
 #[tokio::test]
 async fn a_reorg_during_a_batch() {
     let mut rounds = tokio::task::JoinSet::new();
@@ -834,8 +834,8 @@ async fn a_reorg_during_a_batch() {
     }
 }
 
-// The filters still on their way fit no agreed filter header at that moment, so each time this costs the
-// honest peer that sends them.
+// The filters still on their way fit no agreed filter header at that moment. They are passed over, and the peer
+// that sends them stays.
 #[tokio::test]
 async fn a_rescan_during_a_batch() {
     let chain = FakeChain::new(300);
@@ -847,6 +847,7 @@ async fn a_rescan_during_a_batch() {
     let again = result.filters.iter().rposition(|height| *height == 101);
     let again = &result.filters[again.unwrap()..];
     assert_eq!(again, (101..=300).collect::<Vec<_>>());
+    assert_eq!(misbehaved(&result.warnings), [] as [&Warning; 0]);
 }
 
 // Nothing of the batch that is under way is needed anymore, and its last filter doesn't count.

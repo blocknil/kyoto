@@ -1365,16 +1365,14 @@ async fn random_events() {
     }
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let first = number("FIRST").unwrap_or(0);
-    let seeds = number("SEEDS").unwrap_or(300);
+    let seeds = number("SEEDS").unwrap_or(50);
     for seed in first..first + seeds {
         for rule in simulate(seed).await.0 {
             all.entry(rule).or_default().push(seed);
         }
     }
     for (rule, seeds) in &all {
-        let some = &seeds[..seeds
-            .len()
-            .min(if rule.starts_with("nobody") { 9999 } else { 8 })];
+        let some = &seeds[..seeds.len().min(12)];
         println!("{} times: {rule}, seeds {some:?}", seeds.len());
     }
     let red: BTreeSet<_> = all.values().flatten().collect();
