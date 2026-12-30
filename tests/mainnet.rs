@@ -625,6 +625,16 @@ struct Cost {
     sent: u64,
 }
 
+/// Whether it came, after how many seconds, and its size.
+async fn whole_block(requester: Requester, block: BlockHash) -> (bool, f32, String) {
+    let asked = Instant::now();
+    let block = requester.get_block(block);
+    let block = tokio::time::timeout(Duration::from_secs(300), block).await;
+    let size = block.map(|block| block.map(|block| block.block.total_size()));
+    let came = matches!(size, Ok(Ok(_)));
+    (came, asked.elapsed().as_secs_f32(), format!("{size:?}"))
+}
+
 /// Catches up from the block `behind` blocks before the last one of `agreed`, and checks each filter.
 async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cost {
     let counts = Arc::new(Counts {
@@ -642,12 +652,15 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
     let mut warnings = Vec::new();
     let (mut clients, mut without_progress) = (0, 0);
     let mut largest = (0, None);
-    let (mut payment, mut paid) = (None, !line.payment);
+    // There is none if everything was read before
+    let (mut payment, mut paid) = (None, !line.payment || behind == 0);
+    // The block of the payment, one that didn't come, and those that did
+    let (mut pays, mut missing, mut there) = (None, None, HashSet::new());
     // A client ends when its nodes are used up. The next one goes on from there with others, as long as there
     // is some progress.
     let tip = loop {
         clients += 1;
-        let before = read.len();
+        let before = read.len() + there.len();
         // Filters of blocks that are newer than the agreed ones are read once more
         read.truncate(behind);
         let (blocks, filters) = (blocks + read.len(), filters + read.len());
@@ -704,27 +717,21 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
             match event {
                 Event::IndexedFilter(filter) => {
                     let (height, block) = (filter.height(), filter.block_hash());
-                    if filter.contains_any(&scripts()) {
-                        match requester.get_block(block).await {
-                            Ok(_) => matches += 1,
-                            Err(_) => break Err("a block didn't come"),
+                    if filter.contains_any(&scripts()) && !there.contains(&block) {
+                        if requester.get_block(block).await.is_err() {
+                            missing = Some(block);
+                            break Err("a block didn't come");
                         }
+                        matches += 1;
+                        there.insert(block);
                     }
                     let contents = filter.into_contents();
                     largest = largest.max((contents.len(), Some(block)));
                     read.push((height, block, FilterHash::hash(&contents)));
                     // The largest filter is one of a large block
                     if !paid && payment.is_none() && read.len() >= 40 {
-                        let (requester, block) = (requester.clone(), largest.1.unwrap());
-                        payment = Some(tokio::spawn(async move {
-                            let asked = Instant::now();
-                            let block = requester.get_block(block);
-                            let block = tokio::time::timeout(Duration::from_secs(300), block).await;
-                            let size =
-                                block.map(|block| block.map(|block| block.block.total_size()));
-                            let there = matches!(size, Ok(Ok(_)));
-                            (there, asked.elapsed().as_secs_f32(), format!("{size:?}"))
-                        }));
+                        let block = *pays.get_or_insert(largest.1.unwrap());
+                        payment = Some(tokio::spawn(whole_block(requester.clone(), block)));
                     }
                 }
                 // It comes after the block headers for the first time
@@ -733,7 +740,23 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
                     if compared && last >= update.tip().height() {
                         break Ok(update.tip());
                     }
-                    if !all_ready(&requester).await || requester.rescan_from(last).is_err() {
+                    if !all_ready(&requester).await {
+                        break Err("no more nodes to go to");
+                    }
+                    // A block that didn't come before is asked for first, so that it has the line to itself
+                    if let Some(block) = missing.take() {
+                        let (came, seconds, size) = whole_block(requester.clone(), block).await;
+                        println!(
+                            "RESULT   Block again, client {clients}: {seconds:.1} seconds, {size}"
+                        );
+                        if !came {
+                            missing = Some(block);
+                            break Err("a block didn't come again");
+                        }
+                        there.insert(block);
+                        paid |= pays == Some(block);
+                    }
+                    if requester.rescan_from(last).is_err() {
                         break Err("no more nodes to go to");
                     }
                 }
@@ -741,17 +764,18 @@ async fn catch_up(what: &str, agreed: &Agreed, behind: usize, line: Line) -> Cos
             }
         };
         if let Some(payment) = payment.take() {
-            let (there, seconds, size) = payment.await.unwrap();
+            let (came, seconds, size) = payment.await.unwrap();
             println!("RESULT   Whole block, client {clients}: {seconds:.1} seconds, {size}");
-            paid = there;
+            paid = came;
+            missing = missing.or(pays.filter(|_| !came));
         }
         let _ = requester.shutdown();
-        without_progress = if read.len() > before {
+        without_progress = if read.len() + there.len() > before {
             0
         } else {
             without_progress + 1
         };
-        if end.is_ok() || without_progress == 3 {
+        if end.is_ok() && paid || without_progress == 3 {
             break end;
         }
     };
